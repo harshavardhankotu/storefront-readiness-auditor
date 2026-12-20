@@ -1,11 +1,27 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { auditStorefrontUrl } from '../src/auditor.js';
-import { SafeHttpClient } from '../src/http-client.js';
+import { parseImageDimensions, SafeHttpClient } from '../src/http-client.js';
 import { buildChargeIdempotencyKey, normalizeActorInput, runAuditPipeline } from '../src/main.js';
 import { isBotAllowedByRobots, parseRobotsTxt, RobotsCache } from '../src/robots-cache.js';
-import { isIpBlocked, validateUrlStructure } from '../src/ssrf.js';
+import { createPinnedLookup, isIpBlocked, validateAndResolveUrl, validateUrlStructure } from '../src/ssrf.js';
 import { WHATSAPP_MAX_OG_IMAGE_BYTES, type StorefrontAuditRecord } from '../src/types.js';
 import { extractSitemapEntries, extractUrlsFromCsv, loadTargetUrls } from '../src/url-sources.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+function makePngHeader(width: number, height: number): Uint8Array {
+  const buf = new Uint8Array(24);
+  buf.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  const view = new DataView(buf.buffer);
+  view.setUint32(16, width, false);
+  view.setUint32(20, height, false);
+  return buf;
+}
 
 describe('Bulk Storefront Readiness Auditor', () => {
   it('blocks SSRF targets: localhost, loopback, RFC1918, metadata, IPv6, obfuscated IPs, credentials, non-http schemes, and redirect hops', async () => {
@@ -107,20 +123,49 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(loaded.skippedInvalidUrls).toBe(1);
   });
 
-  it('detects broken and oversized (>300 KB) og:image assets via HEAD and Range fallback', async () => {
+  it('detects broken, oversized (>600 KB), narrow/bad-aspect-ratio og:image assets, missing og:url, and OG tags outside <head> <=300 KB', async () => {
+    expect(WHATSAPP_MAX_OG_IMAGE_BYTES).toBe(614400);
+    expect(parseImageDimensions(makePngHeader(1200, 630))).toEqual({ width: 1200, height: 630 });
+
     const htmlOversized = `<!doctype html><html><head>
       <title>Oversized Product Image Test Page</title>
       <meta name="description" content="A complete meta description well within the fifty to one sixty five character target range." />
       <link rel="canonical" href="https://store.example/heavy" />
       <meta property="og:title" content="Heavy Product" />
       <meta property="og:description" content="Heavy preview image test." />
-      <meta property="og:image" content="https://cdn.example/heavy.jpg" />
-      <script type="application/ld+json">{"@type":"Product","name":"Heavy Product","image":"https://cdn.example/heavy.jpg","offers":{"price":"999","priceCurrency":"INR","availability":"https://schema.org/InStock"}}</script>
+      <meta property="og:url" content="https://store.example/heavy" />
+      <meta property="og:image" content="https://cdn.example/heavy.png" />
+      <script type="application/ld+json">{"@type":"Product","name":"Heavy Product","image":"https://cdn.example/heavy.png","offers":{"price":"999","priceCurrency":"INR","availability":"https://schema.org/InStock"}}</script>
+    </head><body>ok</body></html>`;
+
+    const htmlUnder600Kb = htmlOversized
+      .replace(/https:\/\/store\.example\/heavy/g, 'https://store.example/ok450kb')
+      .replace(/https:\/\/cdn\.example\/heavy\.png/g, 'https://cdn.example/ok450kb.png');
+
+    const htmlNarrowMissingOgUrl = `<!doctype html><html><head>
+      <title>Narrow Image And Missing OG URL Page</title>
+      <meta name="description" content="Testing narrow image dimension flag and missing og:url warning on product page." />
+      <link rel="canonical" href="https://store.example/narrow" />
+      <meta property="og:title" content="Narrow Product" />
+      <meta property="og:description" content="Narrow preview image." />
+      <meta property="og:image" content="https://cdn.example/narrow.png" />
+    </head><body>ok</body></html>`;
+
+    const htmlBadRatio = htmlOversized
+      .replace(/https:\/\/store\.example\/heavy/g, 'https://store.example/banner')
+      .replace(/https:\/\/cdn\.example\/heavy\.png/g, 'https://cdn.example/banner.png');
+
+    const htmlLateHead = `<!doctype html><html><head>${'<!--pad-->'.repeat(32000)}
+      <title>Late OG Tags Past 300KB Page</title>
+      <meta property="og:title" content="Late OG" />
+      <meta property="og:description" content="Late OG description." />
+      <meta property="og:url" content="https://store.example/late" />
+      <meta property="og:image" content="https://cdn.example/ok450kb.png" />
     </head><body>ok</body></html>`;
 
     const htmlBroken = htmlOversized
-      .replace('https://store.example/heavy', 'https://store.example/broken')
-      .replace(/https:\/\/cdn\.example\/heavy\.jpg/g, 'https://cdn.example/missing.jpg');
+      .replace(/https:\/\/store\.example\/heavy/g, 'https://store.example/broken')
+      .replace(/https:\/\/cdn\.example\/heavy\.png/g, 'https://cdn.example/missing.jpg');
 
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = String(input);
@@ -128,19 +173,50 @@ describe('Bulk Storefront Readiness Auditor', () => {
       if (u === 'https://store.example/heavy') {
         return new Response(htmlOversized, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
       }
+      if (u === 'https://store.example/ok450kb') {
+        return new Response(htmlUnder600Kb, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (u === 'https://store.example/narrow') {
+        return new Response(htmlNarrowMissingOgUrl, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (u === 'https://store.example/banner') {
+        return new Response(htmlBadRatio, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (u === 'https://store.example/late') {
+        return new Response(htmlLateHead, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
       if (u === 'https://store.example/broken') {
         return new Response(htmlBroken, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
       }
-      if (u === 'https://cdn.example/heavy.jpg') {
-        if (method === 'HEAD') {
-          return new Response('', { status: 405, headers: { 'content-type': 'image/jpeg' } });
-        }
-        return new Response(new Uint8Array([0xff]), {
+      if (u === 'https://cdn.example/heavy.png') {
+        if (method === 'HEAD') return new Response('', { status: 405, headers: { 'content-type': 'image/png' } });
+        return new Response(makePngHeader(1200, 630), {
           status: 206,
           headers: {
-            'content-type': 'image/jpeg',
-            'content-range': `bytes 0-0/${WHATSAPP_MAX_OG_IMAGE_BYTES + 4096}`
+            'content-type': 'image/png',
+            'content-range': `bytes 0-23/${WHATSAPP_MAX_OG_IMAGE_BYTES + 4096}`
           }
+        });
+      }
+      if (u === 'https://cdn.example/ok450kb.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '460800' } });
+        return new Response(makePngHeader(1200, 630), {
+          status: 206,
+          headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/460800' }
+        });
+      }
+      if (u === 'https://cdn.example/narrow.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '12000' } });
+        return new Response(makePngHeader(200, 200), {
+          status: 206,
+          headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/12000' }
+        });
+      }
+      if (u === 'https://cdn.example/banner.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '50000' } });
+        return new Response(makePngHeader(1200, 200), {
+          status: 206,
+          headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/50000' }
         });
       }
       if (u === 'https://cdn.example/missing.jpg') {
@@ -166,6 +242,51 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(heavyRec.whatsappPreviewReady).toBe(false);
     expect(heavyRec.issues.some((i) => i.code === 'OG_IMAGE_OVERSIZED_WHATSAPP')).toBe(true);
 
+    // 450 KB image MUST PASS under the 600 KB threshold!
+    const ok450Rec = await auditStorefrontUrl('https://store.example/ok450kb', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(ok450Rec.ogImageBytes).toBe(460800);
+    expect(ok450Rec.ogImageWidth).toBe(1200);
+    expect(ok450Rec.ogImageHeight).toBe(630);
+    expect(ok450Rec.ogImageDimensionsOk).toBe(true);
+    expect(ok450Rec.ogTagsInHeadFirst300Kb).toBe(true);
+    expect(ok450Rec.ogImageOversizedForWhatsApp).toBe(false);
+    expect(ok450Rec.whatsappPreviewReady).toBe(true);
+
+    // Narrow image (<300px) & missing og:url
+    const narrowRec = await auditStorefrontUrl('https://store.example/narrow', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(narrowRec.ogImageDimensionsOk).toBe(false);
+    expect(narrowRec.issues.some((i) => i.code === 'OG_IMAGE_TOO_NARROW')).toBe(true);
+    expect(narrowRec.issues.some((i) => i.code === 'MISSING_OG_URL')).toBe(true);
+    expect(narrowRec.whatsappPreviewReady).toBe(false);
+
+    // Aspect ratio > 4:1
+    const ratioRec = await auditStorefrontUrl('https://store.example/banner', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(ratioRec.ogImageDimensionsOk).toBe(false);
+    expect(ratioRec.issues.some((i) => i.code === 'OG_IMAGE_BAD_ASPECT_RATIO')).toBe(true);
+    expect(ratioRec.whatsappPreviewReady).toBe(false);
+
+    // OG tags past first 300 KB of HTML
+    const lateRec = await auditStorefrontUrl('https://store.example/late', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(lateRec.ogTagsInHeadFirst300Kb).toBe(false);
+    expect(lateRec.issues.some((i) => i.code === 'OG_TAGS_OUTSIDE_HEAD_OR_AFTER_300KB')).toBe(true);
+    expect(lateRec.whatsappPreviewReady).toBe(false);
+
     const brokenRec = await auditStorefrontUrl('https://store.example/broken', {
       client,
       robotsCache,
@@ -183,6 +304,7 @@ describe('Bulk Storefront Readiness Auditor', () => {
       <link rel="canonical" href="https://shop.example/p/1" />
       <meta property="og:title" content="Mixed Schema Product" />
       <meta property="og:description" content="Valid OG tags." />
+      <meta property="og:url" content="https://shop.example/p/1" />
       <meta property="og:image" content="https://cdn.example/ok.png" />
       <script type="application/ld+json">
         {"@context":"https://schema.org","@graph":[{"@type":"Organization","name":"Shop"},{"@type":"Product","name":"Wireless Earbuds","offers":{"price":"1499","priceCurrency":"INR"}}]}
@@ -340,5 +462,47 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(summary.totalUrlsAudited).toBe(2);
     expect(summary.totalChargedEvents).toBe(2);
     expect(savedSummary?.stoppedByChargeLimit).toBe(true);
+  });
+
+  it('validates output_schema.json wiring, DNS IP pinning, and stalled response body abort timeout', async () => {
+    // 1. Store output schema exists and is referenced by actor.json
+    const actorJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.actor/actor.json'), 'utf8'));
+    expect(actorJson.output).toBe('./output_schema.json');
+    const outputSchema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.actor/output_schema.json'), 'utf8'));
+    expect(outputSchema.actorOutputSchemaVersion).toBe(1);
+    expect(outputSchema.properties.results.template).toBe('{{links.apiDefaultDatasetUrl}}/items');
+    expect(outputSchema.properties.summary.template).toBe('{{links.apiDefaultKeyValueStoreUrl}}/records/SUMMARY');
+
+    // 2. DNS pinning returns strictly the validated public IP (never re-queries DNS)
+    const resolved = await validateAndResolveUrl('https://shop.example/product', {
+      lookupFn: (async () => [{ address: '93.184.216.34', family: 4 }]) as any
+    });
+    expect(resolved.pinnedAddress).toBe('93.184.216.34');
+    expect(resolved.pinnedFamily).toBe(4);
+    const pinnedLookup = createPinnedLookup(resolved.pinnedAddress!, resolved.pinnedFamily!);
+    await new Promise<void>((resolve, reject) => {
+      pinnedLookup('shop.example', { all: true }, (err, addrs) => {
+        if (err) return reject(err);
+        expect(addrs).toEqual([{ address: '93.184.216.34', family: 4 }]);
+        resolve();
+      });
+    });
+
+    // 3. AbortController stays active through body read so stalled stream aborts cleanly
+    const stalledFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('<html><head>'));
+          init?.signal?.addEventListener('abort', () => {
+            controller.error(init.signal?.reason || new Error('FETCH_TIMEOUT'));
+          });
+        }
+      });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/html' } });
+    });
+    const client = new SafeHttpClient({ fetchImpl: stalledFetch, skipDns: true });
+    await expect(
+      client.fetch('https://slow.example/page', { timeoutMs: 500, maxRetries: 0 })
+    ).rejects.toThrow(/FETCH_TIMEOUT/i);
   });
 });

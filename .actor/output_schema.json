@@ -1,0 +1,19 @@
+{
+  "actorOutputSchemaVersion": 1,
+  "title": "Bulk Storefront Readiness Auditor Output",
+  "description": "Audit results dataset and run-level summary saved to the default Key-Value Store.",
+  "properties": {
+    "results": {
+      "type": "string",
+      "title": "Storefront Audit Results",
+      "description": "Flat, CSV/JSON-ready dataset with one record per audited URL.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items"
+    },
+    "summary": {
+      "type": "string",
+      "title": "Run Summary",
+      "description": "Aggregated run totals, average readiness score, and top recurring issue codes.",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/SUMMARY"
+    }
+  }
+}

@@ -218,22 +218,56 @@ export function validateUrlStructure(rawUrl: string): URL {
   return parsed;
 }
 
+export interface ResolvedSafeUrl {
+  url: URL;
+  hostname: string;
+  pinnedAddress: string | null;
+  pinnedFamily: 4 | 6 | null;
+}
+
+/**
+ * Creates a dns.lookup-compatible callback pinned strictly to a previously validated IP.
+ * Eliminates TOCTOU / DNS rebinding between validation and socket connect.
+ */
+export function createPinnedLookup(
+  pinnedAddress: string,
+  pinnedFamily: 4 | 6
+): (
+  hostname: string,
+  options: dns.LookupOptions | number | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+  callback?: (err: NodeJS.ErrnoException | null, address: any, family?: number) => void
+) => void {
+  return (_hostname, optionsOrCb, maybeCb) => {
+    const cb = (typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb) as
+      | ((err: NodeJS.ErrnoException | null, address: any, family?: number) => void)
+      | undefined;
+    if (typeof cb !== 'function') return;
+    const opts = typeof optionsOrCb === 'object' && optionsOrCb !== null ? optionsOrCb : {};
+    if (opts.all) {
+      cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+    } else {
+      cb(null, pinnedAddress, pinnedFamily);
+    }
+  };
+}
+
 export async function validateAndResolveUrl(
   rawUrl: string,
   options?: { skipDns?: boolean; lookupFn?: typeof dns.promises.lookup }
-): Promise<URL> {
+): Promise<ResolvedSafeUrl> {
   const parsed = validateUrlStructure(rawUrl);
+  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').trim();
   if (options?.skipDns) {
-    return parsed;
+    return { url: parsed, hostname, pinnedAddress: null, pinnedFamily: null };
   }
 
-  const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').trim();
-  if (net.isIP(hostname)) {
+  const literalFamily = net.isIP(hostname);
+  if (literalFamily === 4 || literalFamily === 6) {
     const check = isIpBlocked(hostname);
     if (check.blocked) {
       throw new SsrfError('SSRF_BLOCKED_IP', check.reason || `Blocked IP literal: ${hostname}`);
     }
-    return parsed;
+    return { url: parsed, hostname, pinnedAddress: hostname, pinnedFamily: literalFamily };
   }
 
   const lookup = options?.lookupFn ?? dns.promises.lookup;
@@ -259,5 +293,7 @@ export async function validateAndResolveUrl(
     }
   }
 
-  return parsed;
+  const first = records[0];
+  const fam: 4 | 6 = first.family === 6 || net.isIP(first.address) === 6 ? 6 : 4;
+  return { url: parsed, hostname, pinnedAddress: first.address, pinnedFamily: fam };
 }

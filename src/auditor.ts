@@ -3,6 +3,9 @@ import { SafeHttpClient } from './http-client.js';
 import { isBotAllowedByRobots, RobotsCache } from './robots-cache.js';
 import {
   type AuditIssue,
+  OG_HEAD_MAX_BYTES,
+  OG_IMAGE_MAX_ASPECT_RATIO,
+  OG_IMAGE_MIN_WIDTH_PX,
   type StorefrontAuditRecord,
   WHATSAPP_MAX_OG_IMAGE_BYTES
 } from './types.js';
@@ -180,11 +183,16 @@ function buildErrorRecord(
     contentType: '',
     ogTitle: '',
     ogDescription: '',
+    ogUrl: '',
     ogImage: '',
     ogImageIsHttps: false,
     ogImageStatus: null,
     ogImageContentType: '',
     ogImageBytes: null,
+    ogImageWidth: null,
+    ogImageHeight: null,
+    ogImageDimensionsOk: null,
+    ogTagsInHeadFirst300Kb: false,
     ogImageOversizedForWhatsApp: false,
     whatsappPreviewReady: false,
     jsonLdBlockCount: 0,
@@ -369,7 +377,13 @@ export async function auditStorefrontUrl(
     });
   }
 
-  // Open Graph & WhatsApp Preview
+  // Open Graph & WhatsApp Preview (verify tags inside <head> within first 300 KB of HTML)
+  const rawHtmlStr = res.body || '';
+  const headSliceBuf = Buffer.from(rawHtmlStr, 'utf8').subarray(0, OG_HEAD_MAX_BYTES);
+  const first300KbHtml = headSliceBuf.toString('utf8');
+  const headMatch = first300KbHtml.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i);
+  const $headFirst300Kb = headMatch ? load(`<head>${headMatch[1]}</head>`) : null;
+
   const ogTitle = (
     $('meta[property="og:title"]').attr('content') ??
     $('meta[name="og:title"]').attr('content') ??
@@ -384,6 +398,12 @@ export async function auditStorefrontUrl(
   )
     .replace(/\s+/g, ' ')
     .trim();
+  const rawOgUrl = (
+    $('meta[property="og:url"]').attr('content') ??
+    $('meta[name="og:url"]').attr('content') ??
+    ''
+  ).trim();
+  const ogUrl = rawOgUrl ? resolveMaybeRelativeUrl(rawOgUrl, finalUrl) : '';
   const rawOgImage = (
     $('meta[property="og:image"]').attr('content') ??
     $('meta[property="og:image:secure_url"]').attr('content') ??
@@ -392,6 +412,61 @@ export async function auditStorefrontUrl(
   ).trim();
   const ogImage = rawOgImage ? resolveMaybeRelativeUrl(rawOgImage, finalUrl) : '';
   const ogImageIsHttps = ogImage.toLowerCase().startsWith('https://');
+
+  const metaWidthRaw = Number(($('meta[property="og:image:width"]').attr('content') ?? '').trim());
+  const metaHeightRaw = Number(($('meta[property="og:image:height"]').attr('content') ?? '').trim());
+  const metaWidth = Number.isFinite(metaWidthRaw) && metaWidthRaw > 0 ? Math.round(metaWidthRaw) : null;
+  const metaHeight = Number.isFinite(metaHeightRaw) && metaHeightRaw > 0 ? Math.round(metaHeightRaw) : null;
+
+  const headHasOgTitle = Boolean(
+    $headFirst300Kb &&
+      ($headFirst300Kb('meta[property="og:title"]').attr('content') ??
+        $headFirst300Kb('meta[name="og:title"]').attr('content') ??
+        '')
+        .trim()
+  );
+  const headHasOgDescription = Boolean(
+    $headFirst300Kb &&
+      ($headFirst300Kb('meta[property="og:description"]').attr('content') ??
+        $headFirst300Kb('meta[name="og:description"]').attr('content') ??
+        '')
+        .trim()
+  );
+  const headHasOgUrl = Boolean(
+    $headFirst300Kb &&
+      ($headFirst300Kb('meta[property="og:url"]').attr('content') ??
+        $headFirst300Kb('meta[name="og:url"]').attr('content') ??
+        '')
+        .trim()
+  );
+  const headHasOgImage = Boolean(
+    $headFirst300Kb &&
+      ($headFirst300Kb('meta[property="og:image"]').attr('content') ??
+        $headFirst300Kb('meta[property="og:image:secure_url"]').attr('content') ??
+        $headFirst300Kb('meta[name="og:image"]').attr('content') ??
+        '')
+        .trim()
+  );
+  const hasAnyOgTag = Boolean(ogTitle || ogDescription || ogUrl || ogImage);
+  const ogTagsInHeadFirst300Kb = hasAnyOgTag
+    ? Boolean(
+        $headFirst300Kb &&
+          (!ogTitle || headHasOgTitle) &&
+          (!ogDescription || headHasOgDescription) &&
+          (!ogUrl || headHasOgUrl) &&
+          (!ogImage || headHasOgImage)
+      )
+    : false;
+
+  if (hasAnyOgTag && !ogTagsInHeadFirst300Kb) {
+    issues.push({
+      code: 'OG_TAGS_OUTSIDE_HEAD_OR_AFTER_300KB',
+      severity: 'WARNING',
+      category: 'OG_WHATSAPP',
+      message: 'One or more Open Graph tags are outside <head> or appear past the first 300 KB of HTML.',
+      evidence: `headWithin300KB=${Boolean($headFirst300Kb)}, og:title=${headHasOgTitle}, og:description=${headHasOgDescription}, og:url=${headHasOgUrl}, og:image=${headHasOgImage}`
+    });
+  }
 
   if (!ogTitle) {
     issues.push({
@@ -411,10 +486,22 @@ export async function auditStorefrontUrl(
       evidence: 'No <meta property="og:description"> found.'
     });
   }
+  if (!ogUrl) {
+    issues.push({
+      code: 'MISSING_OG_URL',
+      severity: 'WARNING',
+      category: 'OG_WHATSAPP',
+      message: 'Missing og:url metadata.',
+      evidence: 'No <meta property="og:url"> found.'
+    });
+  }
 
   let ogImageStatus: number | null = null;
   let ogImageContentType = '';
   let ogImageBytes: number | null = null;
+  let ogImageWidth: number | null = metaWidth;
+  let ogImageHeight: number | null = metaHeight;
+  let ogImageDimensionsOk: boolean | null = null;
   let ogImageOversizedForWhatsApp = false;
 
   if (!ogImage) {
@@ -443,6 +530,8 @@ export async function auditStorefrontUrl(
       ogImageStatus = probe.status;
       ogImageContentType = probe.contentType;
       ogImageBytes = probe.bytes;
+      ogImageWidth = probe.width ?? metaWidth;
+      ogImageHeight = probe.height ?? metaHeight;
       ogImageOversizedForWhatsApp = probe.oversizedForWhatsApp;
 
       if (probe.status !== 200) {
@@ -470,8 +559,34 @@ export async function auditStorefrontUrl(
           code: 'OG_IMAGE_OVERSIZED_WHATSAPP',
           severity: 'WARNING',
           category: 'OG_WHATSAPP',
-          message: `og:image exceeds WhatsApp's 300 KB (${WHATSAPP_MAX_OG_IMAGE_BYTES} bytes) preview threshold.`,
+          message: `og:image exceeds WhatsApp's 600 KB (${WHATSAPP_MAX_OG_IMAGE_BYTES} bytes) preview threshold.`,
           evidence: `${probe.bytes ?? '>' + WHATSAPP_MAX_OG_IMAGE_BYTES} bytes at ${ogImage}`
+        });
+      }
+    }
+
+    // Validate image dimensions when available (>= 300px wide, aspect ratio <= 4:1)
+    if (ogImageWidth !== null && ogImageHeight !== null && ogImageHeight > 0 && ogImageWidth > 0) {
+      const aspectRatio = Math.max(ogImageWidth / ogImageHeight, ogImageHeight / ogImageWidth);
+      const wideEnough = ogImageWidth >= OG_IMAGE_MIN_WIDTH_PX;
+      const ratioOk = aspectRatio <= OG_IMAGE_MAX_ASPECT_RATIO;
+      ogImageDimensionsOk = wideEnough && ratioOk;
+      if (!wideEnough) {
+        issues.push({
+          code: 'OG_IMAGE_TOO_NARROW',
+          severity: 'WARNING',
+          category: 'OG_WHATSAPP',
+          message: `og:image width (${ogImageWidth}px) is below the ${OG_IMAGE_MIN_WIDTH_PX}px WhatsApp/social preview minimum.`,
+          evidence: `${ogImageWidth}x${ogImageHeight}px`
+        });
+      }
+      if (!ratioOk) {
+        issues.push({
+          code: 'OG_IMAGE_BAD_ASPECT_RATIO',
+          severity: 'WARNING',
+          category: 'OG_WHATSAPP',
+          message: `og:image aspect ratio (${aspectRatio.toFixed(2)}:1) exceeds ${OG_IMAGE_MAX_ASPECT_RATIO}:1 maximum.`,
+          evidence: `${ogImageWidth}x${ogImageHeight}px`
         });
       }
     }
@@ -484,10 +599,13 @@ export async function auditStorefrontUrl(
   const whatsappPreviewReady = Boolean(
     ogTitle &&
       ogDescription &&
+      ogUrl &&
       ogImage &&
       ogImageIsHttps &&
+      ogTagsInHeadFirst300Kb &&
       ogImageReachableOk &&
-      !ogImageOversizedForWhatsApp
+      !ogImageOversizedForWhatsApp &&
+      ogImageDimensionsOk !== false
   );
 
   // Structured Data (JSON-LD)
@@ -591,11 +709,16 @@ export async function auditStorefrontUrl(
     contentType: res.contentType,
     ogTitle,
     ogDescription,
+    ogUrl,
     ogImage,
     ogImageIsHttps,
     ogImageStatus,
     ogImageContentType,
     ogImageBytes,
+    ogImageWidth,
+    ogImageHeight,
+    ogImageDimensionsOk,
+    ogTagsInHeadFirst300Kb,
     ogImageOversizedForWhatsApp,
     whatsappPreviewReady,
     jsonLdBlockCount,

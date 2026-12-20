@@ -47,11 +47,16 @@ export interface StorefrontAuditRecord {
   // Open Graph & WhatsApp Preview
   ogTitle: string;
   ogDescription: string;
+  ogUrl: string;
   ogImage: string;
   ogImageIsHttps: boolean;
   ogImageStatus: number | null;
   ogImageContentType: string;
   ogImageBytes: number | null;
+  ogImageWidth: number | null;
+  ogImageHeight: number | null;
+  ogImageDimensionsOk: boolean | null;
+  ogTagsInHeadFirst300Kb: boolean;
   ogImageOversizedForWhatsApp: boolean;
   whatsappPreviewReady: boolean;
 
@@ -112,7 +117,10 @@ export interface RunSummary {
   topIssueCodes: Array<{ code: string; count: number }>;
 }
 
-export const WHATSAPP_MAX_OG_IMAGE_BYTES = 307200; // 300 KB
+export const WHATSAPP_MAX_OG_IMAGE_BYTES = 614400; // 600 KB
+export const OG_HEAD_MAX_BYTES = 307200; // First 300 KB of HTML
+export const OG_IMAGE_MIN_WIDTH_PX = 300;
+export const OG_IMAGE_MAX_ASPECT_RATIO = 4; // <= 4:1
 export const MAX_REQUEST_TIMEOUT_MS = 10000;
 export const DEFAULT_USER_AGENT =
   'StorefrontReadinessAuditor/1.0 (+https://apify.com/store)';

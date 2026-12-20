@@ -1,4 +1,5 @@
-import { validateAndResolveUrl, SsrfError } from './ssrf.js';
+import { Agent, fetch as undiciFetch, type Dispatcher } from 'undici';
+import { createPinnedLookup, SsrfError, validateAndResolveUrl, type ResolvedSafeUrl } from './ssrf.js';
 import {
   DEFAULT_USER_AGENT,
   MAX_REQUEST_TIMEOUT_MS,
@@ -29,10 +30,17 @@ export interface SafeFetchResponse {
   truncated: boolean;
 }
 
+export interface ImageDimensions {
+  width: number;
+  height: number;
+}
+
 export interface OgImageProbeResult {
   status: number | null;
   contentType: string;
   bytes: number | null;
+  width: number | null;
+  height: number | null;
   oversizedForWhatsApp: boolean;
   error?: string;
 }
@@ -45,6 +53,7 @@ export interface SafeHttpClientOptions {
 }
 
 const TRANSIENT_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DIMENSION_SAMPLE_BYTES = 65536; // First 64 KB is sufficient for PNG/GIF/WebP/JPEG headers
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -64,20 +73,134 @@ function parseContentLength(headerValue: string | null): number | null {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
+/**
+ * Pure TypeScript binary header parser for PNG, GIF, WebP, and JPEG image dimensions.
+ * Zero native image library dependencies.
+ */
+export function parseImageDimensions(bytes: Uint8Array): ImageDimensions | null {
+  if (!bytes || bytes.length < 10) return null;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const width = view.getUint32(16, false);
+    const height = view.getUint32(20, false);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (bytes.length >= 10 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    const width = view.getUint16(6, true);
+    const height = view.getUint16(8, true);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    const chunkType = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunkType === 'VP8X' && bytes.length >= 30) {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkType === 'VP8L' && bytes.length >= 25 && bytes[20] === 0x2f) {
+      const b1 = bytes[21];
+      const b2 = bytes[22];
+      const b3 = bytes[23];
+      const b4 = bytes[24];
+      const width = 1 + (((b2 & 0x3f) << 8) | b1);
+      const height = 1 + (((b4 & 0x0f) << 10) | (b3 << 2) | ((b2 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkType === 'VP8 ' && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) {
+      const width = view.getUint16(26, true) & 0x3fff;
+      const height = view.getUint16(28, true) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  // JPEG: FF D8 ... SOF0..SOF15 (excluding C4, C8, CC)
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < bytes.length && bytes[offset] === 0xff) offset += 1;
+      if (offset >= bytes.length) break;
+      const marker = bytes[offset];
+      offset += 1;
+
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 1 >= bytes.length) break;
+      const segmentLength = view.getUint16(offset, false);
+      if (segmentLength < 2) break;
+
+      const isSof =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+      if (isSof && offset + 7 < bytes.length) {
+        const height = view.getUint16(offset + 3, false);
+        const width = view.getUint16(offset + 5, false);
+        if (width > 0 && height > 0) return { width, height };
+        return null;
+      }
+      offset += segmentLength;
+    }
+  }
+
+  return null;
+}
+
 async function readStreamCapped(
-  response: Response,
-  maxBytes: number
-): Promise<{ text: string; bytesRead: number; truncated: boolean }> {
+  response: { body: ReadableStream<Uint8Array> | null },
+  maxBytes: number,
+  signal?: AbortSignal
+): Promise<{ bytes: Uint8Array; bytesRead: number; truncated: boolean }> {
   if (!response.body) {
-    return { text: '', bytesRead: 0, truncated: false };
+    return { bytes: new Uint8Array(0), bytesRead: 0, truncated: false };
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let bytesRead = 0;
   let truncated = false;
 
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel(signal.reason).catch(() => {});
+      reader.releaseLock();
+      throw signal.reason instanceof Error ? signal.reason : new Error('FETCH_TIMEOUT');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('FETCH_TIMEOUT');
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value || value.byteLength === 0) continue;
@@ -96,6 +219,7 @@ async function readStreamCapped(
       bytesRead += value.byteLength;
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 
@@ -105,26 +229,49 @@ async function readStreamCapped(
     combined.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const text = new TextDecoder('utf-8', { fatal: false }).decode(combined);
-  return { text, bytesRead, truncated };
+  return { bytes: combined, bytesRead, truncated };
 }
 
-async function countStreamBytesCapped(
-  response: Response,
-  stopAfterBytes: number
-): Promise<{ bytes: number; exceededCap: boolean }> {
+async function countAndSampleStreamBytesCapped(
+  response: { body: ReadableStream<Uint8Array> | null },
+  stopAfterBytes: number,
+  signal?: AbortSignal
+): Promise<{ bytes: number; exceededCap: boolean; sample: Uint8Array }> {
   if (!response.body) {
-    return { bytes: 0, exceededCap: false };
+    return { bytes: 0, exceededCap: false, sample: new Uint8Array(0) };
   }
   const reader = response.body.getReader();
+  const sampleChunks: Uint8Array[] = [];
+  let sampleBytes = 0;
   let bytes = 0;
   let exceededCap = false;
 
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  if (signal) {
+    if (signal.aborted) {
+      await reader.cancel(signal.reason).catch(() => {});
+      reader.releaseLock();
+      throw signal.reason instanceof Error ? signal.reason : new Error('FETCH_TIMEOUT');
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+  }
+
   try {
     while (true) {
+      if (signal?.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error('FETCH_TIMEOUT');
+      }
       const { done, value } = await reader.read();
       if (done) break;
       if (!value) continue;
+
+      if (sampleBytes < DIMENSION_SAMPLE_BYTES) {
+        const take = Math.min(value.byteLength, DIMENSION_SAMPLE_BYTES - sampleBytes);
+        sampleChunks.push(value.subarray(0, take));
+        sampleBytes += take;
+      }
       bytes += value.byteLength;
       if (bytes > stopAfterBytes) {
         exceededCap = true;
@@ -133,20 +280,27 @@ async function countStreamBytesCapped(
       }
     }
   } finally {
+    signal?.removeEventListener('abort', onAbort);
     reader.releaseLock();
   }
 
-  return { bytes, exceededCap };
+  const sample = new Uint8Array(sampleBytes);
+  let offset = 0;
+  for (const chunk of sampleChunks) {
+    sample.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { bytes, exceededCap, sample };
 }
 
 export class SafeHttpClient {
-  private readonly fetchImpl: typeof fetch;
+  private readonly customFetchImpl?: typeof fetch;
   private readonly skipDns: boolean;
   private readonly defaultTimeoutMs: number;
   private readonly defaultUserAgent: string;
 
   constructor(options: SafeHttpClientOptions = {}) {
-    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+    this.customFetchImpl = options.fetchImpl;
     this.skipDns = Boolean(options.skipDns);
     this.defaultTimeoutMs = Math.min(
       MAX_REQUEST_TIMEOUT_MS,
@@ -155,23 +309,70 @@ export class SafeHttpClient {
     this.defaultUserAgent = options.defaultUserAgent?.trim() || DEFAULT_USER_AGENT;
   }
 
-  private async fetchOnceWithTimeout(
-    url: string,
+  /**
+   * Executes one HTTP request pinned strictly to the validated DNS IP address (preserving TLS SNI & Host header).
+   * Returns both the response and a cleanup function that keeps AbortController active through the full body read.
+   */
+  private async startRequestPinned(
+    resolved: ResolvedSafeUrl,
     init: RequestInit,
     timeoutMs: number
-  ): Promise<Response> {
+  ): Promise<{
+    response: Response;
+    signal: AbortSignal;
+    cleanup: () => Promise<void>;
+  }> {
     const controller = new AbortController();
     const timer = setTimeout(() => {
       controller.abort(new Error(`FETCH_TIMEOUT:${timeoutMs}ms`));
     }, timeoutMs);
-    try {
-      return await this.fetchImpl(url, {
-        ...init,
-        redirect: 'manual',
-        signal: controller.signal
-      });
-    } finally {
+
+    const requestUrl = resolved.url.toString();
+    let dispatcher: Dispatcher | null = null;
+
+    const cleanup = async (): Promise<void> => {
       clearTimeout(timer);
+      if (dispatcher) {
+        const d = dispatcher;
+        dispatcher = null;
+        await d.close().catch(() => {});
+      }
+    };
+
+    try {
+      if (this.customFetchImpl) {
+        const response = await this.customFetchImpl(requestUrl, {
+          ...init,
+          redirect: 'manual',
+          signal: controller.signal
+        });
+        return { response, signal: controller.signal, cleanup };
+      }
+
+      if (resolved.pinnedAddress && resolved.pinnedFamily) {
+        dispatcher = new Agent({
+          connect: {
+            servername: resolved.hostname,
+            lookup: createPinnedLookup(resolved.pinnedAddress, resolved.pinnedFamily) as any
+          }
+        });
+      }
+
+      const undiciRes = await undiciFetch(requestUrl, {
+        method: init.method,
+        headers: init.headers as any,
+        redirect: 'manual',
+        signal: controller.signal,
+        ...(dispatcher ? { dispatcher } : {})
+      });
+      return {
+        response: undiciRes as unknown as Response,
+        signal: controller.signal,
+        cleanup
+      };
+    } catch (err) {
+      await cleanup();
+      throw err;
     }
   }
 
@@ -194,16 +395,20 @@ export class SafeHttpClient {
     let redirectHops = 0;
 
     while (true) {
-      const validatedUrl = await validateAndResolveUrl(currentUrl, { skipDns: this.skipDns });
-      const requestUrl = validatedUrl.toString();
+      const resolved = await validateAndResolveUrl(currentUrl, { skipDns: this.skipDns });
+      const requestUrl = resolved.url.toString();
 
-      let response: Response | null = null;
+      let activeHandle: {
+        response: Response;
+        signal: AbortSignal;
+        cleanup: () => Promise<void>;
+      } | null = null;
       let lastError: unknown = null;
 
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
-          response = await this.fetchOnceWithTimeout(
-            requestUrl,
+          activeHandle = await this.startRequestPinned(
+            resolved,
             {
               method,
               headers: {
@@ -216,10 +421,12 @@ export class SafeHttpClient {
             timeoutMs
           );
 
-          if (TRANSIENT_STATUSES.has(response.status) && attempt < maxRetries) {
-            await response.body?.cancel().catch(() => {});
-            const retryAfterRaw = response.headers.get('retry-after');
+          if (TRANSIENT_STATUSES.has(activeHandle.response.status) && attempt < maxRetries) {
+            await activeHandle.response.body?.cancel().catch(() => {});
+            const retryAfterRaw = activeHandle.response.headers.get('retry-after');
             const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
+            await activeHandle.cleanup();
+            activeHandle = null;
             const backoffMs = Number.isFinite(retryAfterSec)
               ? Math.min(2000, Math.max(200, retryAfterSec * 1000))
               : Math.min(1800, 250 * 2 ** attempt);
@@ -228,6 +435,10 @@ export class SafeHttpClient {
           }
           break;
         } catch (err) {
+          if (activeHandle) {
+            await activeHandle.cleanup();
+            activeHandle = null;
+          }
           lastError = err;
           if (err instanceof SsrfError) throw err;
           if (attempt < maxRetries) {
@@ -238,27 +449,46 @@ export class SafeHttpClient {
         }
       }
 
-      if (!response) {
+      if (!activeHandle) {
         throw lastError instanceof Error ? lastError : new Error('NETWORK_ERROR: Request failed');
       }
 
-      // Handle manual redirect hops with SSRF validation on every hop
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (location) {
-          await response.body?.cancel().catch(() => {});
-          redirectHops += 1;
-          if (redirectHops > maxRedirects) {
-            throw new Error(`TOO_MANY_REDIRECTS: Exceeded maximum of ${maxRedirects} redirects.`);
+      const { response, signal, cleanup } = activeHandle;
+      try {
+        // Handle manual redirect hops with SSRF validation + DNS re-pinning on every hop
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers.get('location');
+          if (location) {
+            await response.body?.cancel().catch(() => {});
+            redirectHops += 1;
+            if (redirectHops > maxRedirects) {
+              throw new Error(`TOO_MANY_REDIRECTS: Exceeded maximum of ${maxRedirects} redirects.`);
+            }
+            currentUrl = new URL(location, requestUrl).toString();
+            continue;
           }
-          currentUrl = new URL(location, requestUrl).toString();
-          continue;
         }
-      }
 
-      const contentType = (response.headers.get('content-type') ?? '').trim().toLowerCase();
-      if (method === 'HEAD') {
-        await response.body?.cancel().catch(() => {});
+        const contentType = (response.headers.get('content-type') ?? '').trim().toLowerCase();
+        if (method === 'HEAD') {
+          await response.body?.cancel().catch(() => {});
+          return {
+            requestedUrl: targetUrl,
+            finalUrl: requestUrl,
+            status: response.status,
+            redirectHops,
+            responseTimeMs: Date.now() - startedAt,
+            contentType,
+            headers: response.headers,
+            body: '',
+            bytesRead: 0,
+            truncated: false
+          };
+        }
+
+        // Keep AbortController active throughout the ENTIRE body read!
+        const { bytes, bytesRead, truncated } = await readStreamCapped(response, maxBytes, signal);
+        const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
         return {
           requestedUrl: targetUrl,
           finalUrl: requestUrl,
@@ -267,32 +497,20 @@ export class SafeHttpClient {
           responseTimeMs: Date.now() - startedAt,
           contentType,
           headers: response.headers,
-          body: '',
-          bytesRead: 0,
-          truncated: false
+          body: text,
+          bytesRead,
+          truncated
         };
+      } finally {
+        await cleanup();
       }
-
-      const { text, bytesRead, truncated } = await readStreamCapped(response, maxBytes);
-      return {
-        requestedUrl: targetUrl,
-        finalUrl: requestUrl,
-        status: response.status,
-        redirectHops,
-        responseTimeMs: Date.now() - startedAt,
-        contentType,
-        headers: response.headers,
-        body: text,
-        bytesRead,
-        truncated
-      };
     }
   }
 
   /**
-   * Probes an og:image URL via HEAD first, falling back to a bounded Range: bytes=0-0
-   * or capped streaming read (up to WHATSAPP_MAX_OG_IMAGE_BYTES + 1) to verify HTTP 200,
-   * image content-type, and WhatsApp >300 KB size limit without loading huge images into RAM.
+   * Probes an og:image URL via HEAD first, falling back to bounded Range: bytes=0-65535
+   * or capped streaming read (up to WHATSAPP_MAX_OG_IMAGE_BYTES + 1 = 614,401 bytes)
+   * to verify HTTP 200, image content-type, image dimensions, and WhatsApp >600 KB limit.
    */
   public async probeOgImage(
     imageUrl: string,
@@ -311,91 +529,92 @@ export class SafeHttpClient {
         userAgent
       });
 
-      const headLength = parseContentLength(headRes.headers.get('content-length'));
-      if (headRes.status === 200 && headLength !== null) {
-        return {
-          status: headRes.status,
-          contentType: headRes.contentType,
-          bytes: headLength,
-          oversizedForWhatsApp: headLength > WHATSAPP_MAX_OG_IMAGE_BYTES
-        };
-      }
-
-      // If HEAD returned a clear 404/410, stop early
       if (headRes.status === 404 || headRes.status === 410) {
         return {
           status: headRes.status,
           contentType: headRes.contentType,
           bytes: null,
+          width: null,
+          height: null,
           oversizedForWhatsApp: false
         };
       }
 
-      // Fallback 1: bounded Range: bytes=0-0 probe
-      const validatedUrl = await validateAndResolveUrl(headRes.finalUrl, { skipDns: this.skipDns });
-      const rangeRes = await this.fetchOnceWithTimeout(
-        validatedUrl.toString(),
+      const headLength = parseContentLength(headRes.headers.get('content-length'));
+      const resolved = await validateAndResolveUrl(headRes.finalUrl, { skipDns: this.skipDns });
+      const handle = await this.startRequestPinned(
+        resolved,
         {
           method: 'GET',
           headers: {
             'User-Agent': userAgent,
             Accept: 'image/*,*/*;q=0.8',
-            Range: 'bytes=0-0'
+            Range: `bytes=0-${DIMENSION_SAMPLE_BYTES - 1}`
           }
         },
         timeoutMs
       );
 
-      const rangeContentType = (rangeRes.headers.get('content-type') ?? '').trim().toLowerCase();
-      const totalFromRange = parseContentRangeTotal(rangeRes.headers.get('content-range'));
-      if ((rangeRes.status === 206 || rangeRes.status === 200) && totalFromRange !== null) {
+      try {
+        const rangeRes = handle.response;
+        const rangeContentType = (rangeRes.headers.get('content-type') ?? '').trim().toLowerCase();
+        const totalFromRange = parseContentRangeTotal(rangeRes.headers.get('content-range'));
+
+        if (rangeRes.status === 206 || rangeRes.status === 200) {
+          const { bytes: readLen, exceededCap, sample } = await countAndSampleStreamBytesCapped(
+            rangeRes,
+            WHATSAPP_MAX_OG_IMAGE_BYTES,
+            handle.signal
+          );
+          const dims = parseImageDimensions(sample);
+          const getLength = parseContentLength(rangeRes.headers.get('content-length'));
+          const effectiveBytes =
+            totalFromRange ??
+            headLength ??
+            (rangeRes.status === 200 ? (getLength ?? readLen) : null);
+
+          return {
+            status: 200,
+            contentType: rangeContentType || headRes.contentType,
+            bytes: effectiveBytes,
+            width: dims?.width ?? null,
+            height: dims?.height ?? null,
+            oversizedForWhatsApp:
+              exceededCap || (effectiveBytes !== null && effectiveBytes > WHATSAPP_MAX_OG_IMAGE_BYTES)
+          };
+        }
+
         await rangeRes.body?.cancel().catch(() => {});
-        return {
-          status: rangeRes.status === 206 ? 200 : rangeRes.status,
-          contentType: rangeContentType || headRes.contentType,
-          bytes: totalFromRange,
-          oversizedForWhatsApp: totalFromRange > WHATSAPP_MAX_OG_IMAGE_BYTES
-        };
-      }
+        // If server rejected Range GET (e.g., 405) but HEAD gave 200 + content-length, keep HEAD result
+        if (headRes.status === 200 && headLength !== null) {
+          return {
+            status: 200,
+            contentType: headRes.contentType,
+            bytes: headLength,
+            width: null,
+            height: null,
+            oversizedForWhatsApp: headLength > WHATSAPP_MAX_OG_IMAGE_BYTES
+          };
+        }
 
-      // Fallback 2: if server ignored Range and returned 200 with Content-Length
-      const getLength = parseContentLength(rangeRes.headers.get('content-length'));
-      if (rangeRes.status === 200 && getLength !== null) {
-        await rangeRes.body?.cancel().catch(() => {});
         return {
-          status: 200,
+          status: rangeRes.status || headRes.status,
           contentType: rangeContentType || headRes.contentType,
-          bytes: getLength,
-          oversizedForWhatsApp: getLength > WHATSAPP_MAX_OG_IMAGE_BYTES
+          bytes: headLength,
+          width: null,
+          height: null,
+          oversizedForWhatsApp: headLength !== null && headLength > WHATSAPP_MAX_OG_IMAGE_BYTES
         };
+      } finally {
+        await handle.cleanup();
       }
-
-      // Fallback 3: capped stream read up to 300 KB + 1 byte
-      if (rangeRes.status === 200) {
-        const { bytes, exceededCap } = await countStreamBytesCapped(
-          rangeRes,
-          WHATSAPP_MAX_OG_IMAGE_BYTES
-        );
-        return {
-          status: 200,
-          contentType: rangeContentType || headRes.contentType,
-          bytes,
-          oversizedForWhatsApp: exceededCap || bytes > WHATSAPP_MAX_OG_IMAGE_BYTES
-        };
-      }
-
-      await rangeRes.body?.cancel().catch(() => {});
-      return {
-        status: rangeRes.status || headRes.status,
-        contentType: rangeContentType || headRes.contentType,
-        bytes: null,
-        oversizedForWhatsApp: false
-      };
     } catch (err) {
       return {
         status: null,
         contentType: '',
         bytes: null,
+        width: null,
+        height: null,
         oversizedForWhatsApp: false,
         error: err instanceof Error ? err.message : String(err)
       };

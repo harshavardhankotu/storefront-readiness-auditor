@@ -15,6 +15,7 @@ export interface SafeFetchOptions {
   accept?: string;
   method?: 'GET' | 'HEAD';
   headers?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface SafeFetchResponse {
@@ -326,7 +327,8 @@ export class SafeHttpClient {
   private async startRequestPinned(
     resolved: ResolvedSafeUrl,
     init: RequestInit,
-    timeoutMs: number
+    timeoutMs: number,
+    externalSignal?: AbortSignal
   ): Promise<{
     response: Response;
     signal: AbortSignal;
@@ -336,12 +338,23 @@ export class SafeHttpClient {
     const timer = setTimeout(() => {
       controller.abort(new Error(`FETCH_TIMEOUT:${timeoutMs}ms`));
     }, timeoutMs);
+    const onExternalAbort = () => {
+      controller.abort(externalSignal?.reason ?? new Error('REQUEST_ABORTED'));
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        throw externalSignal.reason instanceof Error ? externalSignal.reason : new Error('REQUEST_ABORTED');
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
 
     const requestUrl = resolved.url.toString();
     let dispatcher: Dispatcher | null = null;
 
     const cleanup = async (): Promise<void> => {
       clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
       if (dispatcher) {
         const d = dispatcher;
         dispatcher = null;
@@ -428,7 +441,8 @@ export class SafeHttpClient {
                 ...(options.headers ?? {})
               }
             },
-            timeoutMs
+            timeoutMs,
+            options.signal
           );
 
           if (TRANSIENT_STATUSES.has(activeHandle.response.status) && attempt < maxRetries) {

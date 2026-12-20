@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { Actor, log } from 'apify';
+import { AgenticDiscoveryCache } from './agentic-discovery-cache.js';
 import { auditStorefrontUrl } from './auditor.js';
 import { SafeHttpClient } from './http-client.js';
 import { RobotsCache } from './robots-cache.js';
@@ -46,6 +47,7 @@ export function normalizeActorInput(raw: ActorInput | null | undefined): Normali
 export interface RunAuditorDependencies {
   client: SafeHttpClient;
   robotsCache: RobotsCache;
+  agenticDiscoveryCache?: AgenticDiscoveryCache;
   pushData: (record: StorefrontAuditRecord) => Promise<void>;
   chargePageAudited: (idempotencyKey: string) => Promise<{ eventChargeLimitReached: boolean; chargedCount?: number }>;
   setSummary: (summary: RunSummary) => Promise<void>;
@@ -69,41 +71,75 @@ export async function runAuditPipeline(
   let totalChargedEvents = 0;
   const records: StorefrontAuditRecord[] = [];
   const issueCounts = new Map<string, number>();
+  const abortController = new AbortController();
+
+  // Single-flight commit mutex guarantees that when any concurrent worker observes
+  // eventChargeLimitReached, no other in-flight worker can push data or call charge().
+  let commitQueue: Promise<void> = Promise.resolve();
+  const runCommitExclusive = async (fn: () => Promise<void>): Promise<void> => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const prev = commitQueue;
+    commitQueue = prev.then(() => gate);
+    await prev;
+    try {
+      await fn();
+    } finally {
+      release();
+    }
+  };
 
   const worker = async (): Promise<void> => {
-    while (!stoppedByChargeLimit) {
+    while (!stoppedByChargeLimit && !abortController.signal.aborted) {
       const idx = nextIndex++;
       if (idx >= queue.length) break;
       const targetUrl = queue[idx];
 
-      const record = await auditStorefrontUrl(targetUrl, {
-        client: deps.client,
-        robotsCache: deps.robotsCache,
-        checkOgImageSize: input.checkOgImageSize,
-        sitemapUrls: batch.sitemapUrls,
-        userAgent: input.userAgent
-      });
-
-      await deps.pushData(record);
-      records.push(record);
-      for (const issue of record.issues) {
-        issueCounts.set(issue.code, (issueCounts.get(issue.code) ?? 0) + 1);
-      }
-
-      const idempotencyKey = buildChargeIdempotencyKey(targetUrl);
-      const chargeResult = await deps.chargePageAudited(idempotencyKey);
-      if ((chargeResult.chargedCount ?? 1) > 0) {
-        totalChargedEvents += chargeResult.chargedCount ?? 1;
-      }
-
-      if (chargeResult.eventChargeLimitReached) {
-        stoppedByChargeLimit = true;
-        log.info('Pay-per-event spending cap reached; stopping remaining URLs gracefully.', {
-          auditedSoFar: records.length,
-          queuedTotal: queue.length
+      let record: StorefrontAuditRecord;
+      try {
+        record = await auditStorefrontUrl(targetUrl, {
+          client: deps.client,
+          robotsCache: deps.robotsCache,
+          agenticDiscoveryCache: deps.agenticDiscoveryCache,
+          checkOgImageSize: input.checkOgImageSize,
+          sitemapUrls: batch.sitemapUrls,
+          userAgent: input.userAgent,
+          signal: abortController.signal
         });
-        break;
+      } catch (err) {
+        if (stoppedByChargeLimit || abortController.signal.aborted) break;
+        throw err;
       }
+
+      if (stoppedByChargeLimit || abortController.signal.aborted) break;
+
+      await runCommitExclusive(async () => {
+        if (stoppedByChargeLimit || abortController.signal.aborted) return;
+
+        const idempotencyKey = buildChargeIdempotencyKey(targetUrl);
+        const chargeResult = await deps.chargePageAudited(idempotencyKey);
+        const charged = typeof chargeResult.chargedCount === 'number' ? chargeResult.chargedCount : 1;
+
+        if (charged > 0) {
+          totalChargedEvents += charged;
+          await deps.pushData(record);
+          records.push(record);
+          for (const issue of record.issues) {
+            issueCounts.set(issue.code, (issueCounts.get(issue.code) ?? 0) + 1);
+          }
+        }
+
+        if (chargeResult.eventChargeLimitReached) {
+          stoppedByChargeLimit = true;
+          abortController.abort(new Error('EVENT_CHARGE_LIMIT_REACHED'));
+          log.info('Pay-per-event spending cap reached; stopping remaining URLs gracefully.', {
+            auditedSoFar: records.length,
+            queuedTotal: queue.length
+          });
+        }
+      });
     }
   };
 
@@ -123,6 +159,20 @@ export async function runAuditPipeline(
     .sort((a, b) => b.count - a.count)
     .slice(0, 10);
 
+  const ucpReadyOriginSet = new Set<string>();
+  const llmsTxtCustomOriginSet = new Set<string>();
+  for (const r of records) {
+    let originKey = '';
+    try {
+      originKey = new URL(r.finalUrl || r.url).origin.toLowerCase();
+    } catch {
+      originKey = '';
+    }
+    if (!originKey) continue;
+    if (r.hasValidUcpProfile) ucpReadyOriginSet.add(originKey);
+    if (r.llmsTxtSource === 'CUSTOM') llmsTxtCustomOriginSet.add(originKey);
+  }
+
   const summary: RunSummary = {
     startedAt,
     completedAt: new Date(completedAtMs).toISOString(),
@@ -136,6 +186,11 @@ export async function runAuditPipeline(
     averageReadinessScore: avgScore,
     whatsappReadyCount: records.filter((r) => r.whatsappPreviewReady).length,
     withProductJsonLdCount: records.filter((r) => r.hasProductJsonLd).length,
+    agenticProductReadyCount: records.filter(
+      (r) => r.hasProductJsonLd && r.missingAgenticProductFields.length === 0
+    ).length,
+    ucpReadyOrigins: ucpReadyOriginSet.size,
+    llmsTxtCustomOrigins: llmsTxtCustomOriginSet.size,
     indexableCount: records.filter((r) => r.isIndexable).length,
     oversizedOgImageCount: records.filter((r) => r.ogImageOversizedForWhatsApp).length,
     fetchErrorCount: records.filter((r) => r.httpStatus === null || r.httpStatus >= 400).length,
@@ -173,10 +228,12 @@ if (isMainModule) {
 
     const client = new SafeHttpClient({ defaultUserAgent: input.userAgent });
     const robotsCache = new RobotsCache();
+    const agenticDiscoveryCache = new AgenticDiscoveryCache();
 
     const summary = await runAuditPipeline(input, {
       client,
       robotsCache,
+      agenticDiscoveryCache,
       pushData: async (record) => {
         await Actor.pushData(record);
       },

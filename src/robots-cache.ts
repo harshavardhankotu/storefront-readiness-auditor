@@ -137,7 +137,11 @@ export function isBotAllowedByRobots(
 export class RobotsCache {
   private readonly cache = new Map<string, Promise<OriginRobotsEntry>>();
 
-  public async getForOrigin(origin: string, client: SafeHttpClient): Promise<OriginRobotsEntry> {
+  public async getForOrigin(
+    origin: string,
+    client: SafeHttpClient,
+    options?: { signal?: AbortSignal }
+  ): Promise<OriginRobotsEntry> {
     const key = origin.toLowerCase();
     const existing = this.cache.get(key);
     if (existing) return existing;
@@ -149,7 +153,8 @@ export class RobotsCache {
           accept: 'text/plain,*/*;q=0.8',
           maxRedirects: 3,
           maxRetries: 1,
-          timeoutMs: 6000
+          timeoutMs: 6000,
+          signal: options?.signal
         });
         if (res.status >= 200 && res.status < 300) {
           return { status: res.status, parsed: parseRobotsTxt(res.body) };

@@ -5,7 +5,8 @@ export type IssueCategory =
   | 'OG_WHATSAPP'
   | 'SCHEMA'
   | 'SEO'
-  | 'CRAWLABILITY';
+  | 'CRAWLABILITY'
+  | 'AGENTIC_COMMERCE';
 
 export interface AuditIssue {
   code: string;
@@ -37,6 +38,7 @@ export interface NormalizedActorInput {
 
 export type OgImageDimensionsStatus = 'VERIFIED_OK' | 'FAILED' | 'UNKNOWN';
 export type WhatsappPreviewStatus = 'READY' | 'NOT_READY' | 'UNKNOWN';
+export type LlmsTxtSource = 'SHOPIFY_DEFAULT' | 'CUSTOM' | 'NONE';
 
 export interface StorefrontAuditRecord {
   // Fetch & Redirects
@@ -76,7 +78,12 @@ export interface StorefrontAuditRecord {
   productPrice: string;
   productCurrency: string;
   productAvailability: string;
+  productGtin: string;
+  hasAggregateRating: boolean;
+  hasShippingDetails: boolean;
+  hasReturnPolicy: boolean;
   missingProductSchemaFields: string[];
+  missingAgenticProductFields: string[];
 
   // Core SEO & Canonical
   title: string;
@@ -88,14 +95,31 @@ export interface StorefrontAuditRecord {
   metaRobots: string;
   isIndexable: boolean;
 
-  // Domain-Level Crawl & AI-Search Readiness
+  // Agentic Commerce Discovery (cached once per origin)
+  ucpProfileStatus: number | null;
+  hasValidUcpProfile: boolean;
+  ucpCapabilities: string[];
+  llmsTxtStatus: number | null;
+  hasLlmsTxt: boolean;
+  llmsTxtSource: LlmsTxtSource;
+  agenticCommerceReady: boolean;
+
+  // Domain-Level Crawl & Split AI Permissions (Shopping/Search vs Training)
   robotsTxtStatus: number | null;
   inSitemap: boolean;
   allowsGooglebot: boolean;
-  allowsGptBot: boolean;
-  allowsPerplexityBot: boolean;
-  allowsClaudeBot: boolean;
+  // AI Shopping / Search Agents
   allowsOaiSearchBot: boolean;
+  allowsChatGptUser: boolean;
+  allowsPerplexityBot: boolean;
+  allowsPerplexityUser: boolean;
+  allowsClaudeSearchBot: boolean;
+  allowsClaudeUser: boolean;
+  // AI Training Crawlers
+  allowsGptBot: boolean;
+  allowsClaudeBot: boolean;
+  allowsGoogleExtended: boolean;
+  allowsAmazonbot: boolean;
 
   // Evidence-Backed Issue Summary
   readinessScore: number;
@@ -118,6 +142,9 @@ export interface RunSummary {
   averageReadinessScore: number;
   whatsappReadyCount: number;
   withProductJsonLdCount: number;
+  agenticProductReadyCount: number;
+  ucpReadyOrigins: number;
+  llmsTxtCustomOrigins: number;
   indexableCount: number;
   oversizedOgImageCount: number;
   fetchErrorCount: number;

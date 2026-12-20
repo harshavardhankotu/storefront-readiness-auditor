@@ -4,6 +4,11 @@ import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  AgenticDiscoveryCache,
+  classifyLlmsTxt,
+  parseUcpProfile
+} from '../src/agentic-discovery-cache.js';
 import { auditStorefrontUrl } from '../src/auditor.js';
 import { parseImageDimensions, SafeHttpClient } from '../src/http-client.js';
 import { buildChargeIdempotencyKey, normalizeActorInput, runAuditPipeline } from '../src/main.js';
@@ -622,5 +627,275 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(svgRec.issues.some((i) => i.code === 'OG_IMAGE_DIMENSIONS_UNKNOWN')).toBe(true);
     expect(svgRec.whatsappPreviewStatus).toBe('UNKNOWN');
     expect(svgRec.whatsappPreviewReady).toBe(false);
+  });
+
+  it('enforces .actor/actor.json description <= 250 chars and prevents concurrent PPE spending-cap over-charges (concurrency >= 3)', async () => {
+    const actorJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.actor/actor.json'), 'utf8'));
+    expect(actorJson.description.length).toBeLessThanOrEqual(250);
+
+    const datasetSchema = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.actor/dataset_schema.json'), 'utf8'));
+    expect(datasetSchema.views.agentic_commerce).toBeDefined();
+
+    // Launch 4 concurrent workers over 8 URLs; cap hits on the 2nd charge.
+    // Workers finishing simultaneously must NOT push or charge past the 2nd URL.
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.endsWith('/robots.txt')) {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      }
+      await new Promise((r) => setTimeout(r, u.endsWith('/1') ? 10 : u.endsWith('/2') ? 15 : 20));
+      return new Response(
+        '<html><head><title>Concurrent Cap Test Product Page</title></head><body>ok</body></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } }
+      );
+    });
+
+    const pushed: StorefrontAuditRecord[] = [];
+    const chargeKeys: string[] = [];
+    let savedSummary: any = null;
+
+    const summary = await runAuditPipeline(
+      normalizeActorInput({
+        urls: [
+          'https://cap.example/1',
+          'https://cap.example/2',
+          'https://cap.example/3',
+          'https://cap.example/4',
+          'https://cap.example/5',
+          'https://cap.example/6',
+          'https://cap.example/7',
+          'https://cap.example/8'
+        ],
+        concurrency: 4,
+        checkOgImageSize: false
+      }),
+      {
+        client: new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true }),
+        robotsCache: new RobotsCache(),
+        pushData: async (rec) => {
+          pushed.push(rec);
+        },
+        chargePageAudited: async (key) => {
+          await new Promise((r) => setTimeout(r, 10));
+          chargeKeys.push(key);
+          return {
+            eventChargeLimitReached: chargeKeys.length >= 2,
+            chargedCount: 1
+          };
+        },
+        setSummary: async (s) => {
+          savedSummary = s;
+        }
+      }
+    );
+
+    expect(chargeKeys.length).toBe(2);
+    expect(pushed.length).toBe(2);
+    expect(summary.totalChargedEvents).toBe(2);
+    expect(summary.totalUrlsAudited).toBe(2);
+    expect(summary.stoppedByChargeLimit).toBe(true);
+    expect(savedSummary?.stoppedByChargeLimit).toBe(true);
+  });
+
+  it('audits /.well-known/ucp, /llms.txt (CUSTOM vs SHOPIFY_DEFAULT vs NONE), split AI shopping vs training bots, and all 6 Product JSON-LD agentic fields', async () => {
+    // Unit-level parser checks
+    expect(parseUcpProfile(200, '{"ucp":{"capabilities":{"dev.ucp.shopping.checkout":{}}}}')).toEqual({
+      hasValidUcpProfile: true,
+      ucpCapabilities: ['dev.ucp.shopping.checkout']
+    });
+    expect(parseUcpProfile(200, '["not-an-object"]')).toEqual({
+      hasValidUcpProfile: false,
+      ucpCapabilities: []
+    });
+    expect(parseUcpProfile(404, '{"capabilities":["x"]}')).toEqual({
+      hasValidUcpProfile: false,
+      ucpCapabilities: []
+    });
+
+    expect(classifyLlmsTxt(200, '# Agent Instructions\nThis store supports Shopify Storefront MCP at /api/mcp and /products.json', 'text/plain')).toEqual({
+      hasLlmsTxt: true,
+      llmsTxtSource: 'SHOPIFY_DEFAULT'
+    });
+    expect(classifyLlmsTxt(200, '# Acme Running Shoes\nDirect catalog guide for shoppers and AI assistants.', 'text/plain')).toEqual({
+      hasLlmsTxt: true,
+      llmsTxtSource: 'CUSTOM'
+    });
+    expect(classifyLlmsTxt(200, '<!doctype html><html><body>Not found</body></html>', 'text/html')).toEqual({
+      hasLlmsTxt: false,
+      llmsTxtSource: 'NONE'
+    });
+
+    const robotsSplit = `
+      User-agent: OAI-SearchBot
+      Allow: /
+      User-agent: ChatGPT-User
+      Allow: /
+      User-agent: PerplexityBot
+      Allow: /
+      User-agent: Perplexity-User
+      Allow: /
+      User-agent: Claude-SearchBot
+      Allow: /
+      User-agent: Claude-User
+      Allow: /
+      User-agent: GPTBot
+      Disallow: /
+      User-agent: ClaudeBot
+      Disallow: /
+      User-agent: Google-Extended
+      Disallow: /
+      User-agent: Amazonbot
+      Disallow: /
+    `;
+
+    const fullAgenticProductHtml = `<!doctype html><html><head>
+      <title>Full Agentic Commerce Product Page</title>
+      <meta name="description" content="Complete product with GTIN, aggregateRating, shippingDetails, and merchant return policy." />
+      <link rel="canonical" href="https://ready.example/products/shoe" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        name: 'CloudRunner Pro',
+        image: 'https://ready.example/shoe.png',
+        gtin13: '8901234567890',
+        aggregateRating: { '@type': 'AggregateRating', ratingValue: '4.7', reviewCount: '128' },
+        offers: {
+          '@type': 'Offer',
+          price: '4999',
+          priceCurrency: 'INR',
+          availability: 'https://schema.org/InStock',
+          shippingDetails: { '@type': 'OfferShippingDetails', shippingRate: { '@type': 'MonetaryAmount', value: '0', currency: 'INR' } },
+          hasMerchantReturnPolicy: { '@type': 'MerchantReturnPolicy', returnPolicyCategory: 'https://schema.org/MerchantReturnFiniteReturnWindow' }
+        }
+      })}</script>
+    </head><body>ok</body></html>`;
+
+    const incompleteProductHtml = `<!doctype html><html><head>
+      <title>Incomplete Agentic Product Page</title>
+      <link rel="canonical" href="https://shopify-def.example/products/mug" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        name: 'Ceramic Mug',
+        image: 'https://shopify-def.example/mug.png',
+        offers: { '@type': 'Offer', price: '499', priceCurrency: 'INR', availability: 'https://schema.org/InStock' }
+      })}</script>
+    </head><body>ok</body></html>`;
+
+    let readyUcpFetches = 0;
+    let readyLlmsFetches = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u === 'https://ready.example/robots.txt') return new Response(robotsSplit, { status: 200, headers: { 'content-type': 'text/plain' } });
+      if (u === 'https://ready.example/.well-known/ucp') {
+        readyUcpFetches += 1;
+        return new Response(JSON.stringify({ ucp: { version: '2026-01-11', capabilities: [{ name: 'dev.ucp.shopping.checkout' }, { name: 'dev.ucp.shopping.order' }] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (u === 'https://ready.example/llms.txt') {
+        readyLlmsFetches += 1;
+        return new Response('# CloudRunner Store\nOfficial product catalog, warranty, and size guide.', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' }
+        });
+      }
+      if (u.startsWith('https://ready.example/products/')) {
+        return new Response(fullAgenticProductHtml.replace('/products/shoe', new URL(u).pathname), {
+          status: 200,
+          headers: { 'content-type': 'text/html' }
+        });
+      }
+      if (u === 'https://shopify-def.example/robots.txt') {
+        return new Response('User-agent: OAI-SearchBot\nDisallow: /\nUser-agent: GPTBot\nAllow: /\n', { status: 200 });
+      }
+      if (u === 'https://shopify-def.example/.well-known/ucp') return new Response('not found', { status: 404 });
+      if (u === 'https://shopify-def.example/llms.txt') {
+        return new Response('# Agent Instructions\nAuto-generated by Shopify. Use /products.json and Storefront MCP.', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' }
+        });
+      }
+      if (u === 'https://shopify-def.example/products/mug') {
+        return new Response(incompleteProductHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const collected: StorefrontAuditRecord[] = [];
+    const summary = await runAuditPipeline(
+      normalizeActorInput({
+        urls: [
+          'https://ready.example/products/shoe',
+          'https://ready.example/products/shoe-2',
+          'https://shopify-def.example/products/mug'
+        ],
+        concurrency: 2,
+        checkOgImageSize: false
+      }),
+      {
+        client: new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true }),
+        robotsCache: new RobotsCache(),
+        agenticDiscoveryCache: new AgenticDiscoveryCache(),
+        pushData: async (rec) => {
+          collected.push(rec);
+        },
+        chargePageAudited: async () => ({ eventChargeLimitReached: false, chargedCount: 1 }),
+        setSummary: async () => {}
+      }
+    );
+
+    // Cached once per origin across multiple URLs on ready.example
+    expect(readyUcpFetches).toBe(1);
+    expect(readyLlmsFetches).toBe(1);
+
+    const readyRec = collected.find((r) => r.url === 'https://ready.example/products/shoe')!;
+    expect(readyRec.hasValidUcpProfile).toBe(true);
+    expect(readyRec.ucpCapabilities).toEqual(['dev.ucp.shopping.checkout', 'dev.ucp.shopping.order']);
+    expect(readyRec.hasLlmsTxt).toBe(true);
+    expect(readyRec.llmsTxtSource).toBe('CUSTOM');
+    expect(readyRec.productGtin).toBe('8901234567890');
+    expect(readyRec.hasAggregateRating).toBe(true);
+    expect(readyRec.hasShippingDetails).toBe(true);
+    expect(readyRec.hasReturnPolicy).toBe(true);
+    expect(readyRec.missingAgenticProductFields).toEqual([]);
+    // Shopping agents allowed while training crawlers blocked -> STILL agenticCommerceReady!
+    expect(readyRec.allowsOaiSearchBot).toBe(true);
+    expect(readyRec.allowsChatGptUser).toBe(true);
+    expect(readyRec.allowsPerplexityBot).toBe(true);
+    expect(readyRec.allowsPerplexityUser).toBe(true);
+    expect(readyRec.allowsClaudeSearchBot).toBe(true);
+    expect(readyRec.allowsClaudeUser).toBe(true);
+    expect(readyRec.allowsGptBot).toBe(false);
+    expect(readyRec.allowsClaudeBot).toBe(false);
+    expect(readyRec.allowsGoogleExtended).toBe(false);
+    expect(readyRec.allowsAmazonbot).toBe(false);
+    expect(readyRec.agenticCommerceReady).toBe(true);
+    expect(readyRec.issues.some((i) => i.code === 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS')).toBe(true);
+    expect(readyRec.issues.some((i) => i.code === 'ROBOTS_BLOCKS_AI_SHOPPING_AGENTS')).toBe(false);
+
+    const shopifyRec = collected.find((r) => r.url === 'https://shopify-def.example/products/mug')!;
+    expect(shopifyRec.hasValidUcpProfile).toBe(false);
+    expect(shopifyRec.hasLlmsTxt).toBe(true);
+    expect(shopifyRec.llmsTxtSource).toBe('SHOPIFY_DEFAULT');
+    expect(shopifyRec.missingAgenticProductFields).toEqual([
+      'gtin',
+      'aggregateRating',
+      'shippingDetails',
+      'hasMerchantReturnPolicy'
+    ]);
+    expect(shopifyRec.allowsOaiSearchBot).toBe(false);
+    expect(shopifyRec.allowsGptBot).toBe(true);
+    expect(shopifyRec.agenticCommerceReady).toBe(false);
+    expect(shopifyRec.issues.some((i) => i.code === 'ROBOTS_BLOCKS_AI_SHOPPING_AGENTS')).toBe(true);
+    expect(shopifyRec.issues.some((i) => i.code === 'LLMS_TXT_SHOPIFY_DEFAULT')).toBe(true);
+    expect(shopifyRec.issues.some((i) => i.code === 'UCP_PROFILE_MISSING_OR_INVALID')).toBe(true);
+    expect(shopifyRec.issues.some((i) => i.code === 'AGENTIC_PRODUCT_SCHEMA_INCOMPLETE')).toBe(true);
+
+    // Aggregate run SUMMARY metrics
+    expect(summary.ucpReadyOrigins).toBe(1);
+    expect(summary.llmsTxtCustomOrigins).toBe(1);
+    expect(summary.agenticProductReadyCount).toBe(2);
   });
 });

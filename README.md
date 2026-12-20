@@ -1,31 +1,38 @@
-# Bulk Storefront Readiness Auditor
+# Bulk Storefront Readiness Auditor (Agentic Commerce & Preview Audits)
 
-Fast, lightweight, **browserless** Apify Actor for auditing Shopify, WooCommerce, and D2C storefront pages in bulk—checking **Open Graph / WhatsApp link previews** (absolute `https://` `og:image`, `og:url`, `<head>` within first `300 KB`, verified `>= 300px` / `<= 4:1` dimensions, and strictly `< 600 KB` image size), **Product JSON-LD structured data**, **canonical SEO**, and **AI-search crawler permissions** (`GPTBot`, `PerplexityBot`, `ClaudeBot`, `OAI-SearchBot`, `Googlebot`).
+Fast, lightweight, **browserless** Apify Actor for auditing Shopify, WooCommerce, and D2C storefronts in bulk for **2026 Agentic Commerce & Storefront Readiness**—checking:
 
-Built with Node.js native `fetch` and `cheerio` (zero Playwright/Chromium, zero proxies, zero LLMs), targeting **256–512 MB RAM**.
+- **Universal Commerce Protocol (`/.well-known/ucp`):** HTTP status, valid JSON profile object, and declared capability names (cached once per origin).
+- **`/llms.txt` Discovery:** HTTP status, plain-text/markdown validation (rejects HTML soft-404s), and source classification (`CUSTOM` vs `SHOPIFY_DEFAULT` vs `NONE`).
+- **Split `robots.txt` Bot Permissions:** Separates **AI Shopping / Search Agents** (`OAI-SearchBot`, `ChatGPT-User`, `PerplexityBot`, `Perplexity-User`, `Claude-SearchBot`, `Claude-User`) from **AI Training Crawlers** (`GPTBot`, `ClaudeBot`, `Google-Extended`, `Amazonbot`) and `Googlebot`.
+- **6-Field Agentic Product JSON-LD:** Validates `price`, `availability`, `gtin` (`gtin`/`gtin8`/`gtin12`/`gtin13`/`gtin14`/`mpn`/`sku`), `aggregateRating`, `shippingDetails`, and `hasMerchantReturnPolicy`, alongside core rich-result fields.
+- **Open Graph / WhatsApp Previews & SEO:** Absolute `https://` `og:image`, `og:url`, `<head>` within first `300 KB`, verified `>= 300px` / `<= 4:1` dimensions, strictly `< 600 KB` image size (`bytes < 614400`), canonical alignment, and indexability.
+
+Built with Node.js native `fetch` + `undici` IP-pinned networking and `cheerio` (zero Playwright/Chromium, zero proxies, zero LLMs), targeting **256–512 MB RAM**.
 
 ---
 
 ## Who This Is For
 
-- **Shopify / WooCommerce / D2C Agencies** auditing client product catalogs before launches or WhatsApp/social ad campaigns.
-- **Technical SEO & Growth Teams** scanning sitemaps for missing canonicals, `noindex` tags, broken `og:image` assets, or incomplete Product schema.
-- **AI-Search Readiness Teams** verifying whether `robots.txt` blocks `GPTBot`, `PerplexityBot`, `ClaudeBot`, or `OAI-SearchBot`.
+- **Shopify / WooCommerce / D2C Agencies** auditing catalogs for Agentic Commerce discovery (`/.well-known/ucp`, `/llms.txt`, 6-field Product JSON-LD) and WhatsApp/social launches.
+- **Technical SEO & AI-Search Teams** separating live AI shopping agent permissions (`OAI-SearchBot`, `ChatGPT-User`, `Perplexity-User`, `Claude-SearchBot`) from AI training crawlers (`GPTBot`, `ClaudeBot`, `Google-Extended`, `Amazonbot`).
+- **E-Commerce Operations** verifying bulk sitemaps for missing GTINs, ratings, shipping/return policy markup, broken `og:image` assets, or `noindex` tags.
 
 ---
 
 ## What It Checks Per URL
 
-Every audited URL produces one flat, CSV/JSON-ready dataset row across 4 Apify Console views (**Overview**, **OG / WhatsApp Issues**, **Schema / SEO**, **AI Crawlers**):
+Every audited URL produces one flat, CSV/JSON-ready dataset row across 5 Apify Console views (**Overview**, **OG / WhatsApp Issues**, **Schema / SEO**, **Agentic Commerce**, **AI Crawlers**):
 
 - **Fetch & Redirects:** `url`, `finalUrl`, `httpStatus`, `redirectHops`, `responseTimeMs`, `contentType`.
+- **Agentic Commerce Discovery (cached once per origin):** `ucpProfileStatus`, `hasValidUcpProfile`, `ucpCapabilities`, `llmsTxtStatus`, `hasLlmsTxt`, `llmsTxtSource` (`SHOPIFY_DEFAULT` | `CUSTOM` | `NONE`), `agenticCommerceReady`.
 - **Open Graph & WhatsApp Preview:** `ogTitle`, `ogDescription`, `ogUrl`, `ogImage`, `ogImageRaw`, `ogImageIsAbsoluteUrl`, `ogImageIsHttps`, `ogImageStatus`, `ogImageContentType`, `ogImageBytes`, `ogImageWidth`, `ogImageHeight`, `ogImageDimensionsOk`, `ogImageDimensionsStatus` (`VERIFIED_OK` | `FAILED` | `UNKNOWN`), `ogTagsInHeadFirst300Kb`, `ogImageOversizedForWhatsApp` (`>= 614,400` bytes; images must be strictly `< 600 KB`), `whatsappPreviewStatus` (`READY` | `NOT_READY` | `UNKNOWN`), `whatsappPreviewReady` (`true` only when every check—including verified dimensions—passes).
-- **Structured Data (JSON-LD):** `jsonLdBlockCount`, `jsonLdInvalidCount`, `jsonLdTypes`, `hasProductJsonLd`, `productName`, `productPrice`, `productCurrency`, `productAvailability`, `missingProductSchemaFields` (`name`, `image`, `offers.price`, `offers.availability`).
+- **Structured Data (JSON-LD):** `jsonLdBlockCount`, `jsonLdInvalidCount`, `jsonLdTypes`, `hasProductJsonLd`, `productName`, `productPrice`, `productCurrency`, `productAvailability`, `productGtin`, `hasAggregateRating`, `hasShippingDetails`, `hasReturnPolicy`, `missingProductSchemaFields` (`name`, `image`, `offers.price`, `offers.availability`), `missingAgenticProductFields` (`price`, `availability`, `gtin`, `aggregateRating`, `shippingDetails`, `hasMerchantReturnPolicy`).
 - **Core SEO & Canonical:** `title`, `titleLength`, `metaDescription`, `metaDescriptionLength`, `canonicalUrl`, `canonicalMatchesFinal`, `metaRobots`, `isIndexable`.
-- **Domain-Level Crawl & AI-Search Readiness (cached once per origin):** `robotsTxtStatus`, `inSitemap`, `allowsGooglebot`, `allowsGptBot`, `allowsPerplexityBot`, `allowsClaudeBot`, `allowsOaiSearchBot`.
+- **Domain-Level Crawl & Split AI Permissions (cached once per origin):** `robotsTxtStatus`, `inSitemap`, `allowsGooglebot`, AI Shopping/Search Agents (`allowsOaiSearchBot`, `allowsChatGptUser`, `allowsPerplexityBot`, `allowsPerplexityUser`, `allowsClaudeSearchBot`, `allowsClaudeUser`), and AI Training Crawlers (`allowsGptBot`, `allowsClaudeBot`, `allowsGoogleExtended`, `allowsAmazonbot`).
 - **Evidence-Backed Scoring:** `readinessScore` (0–100 deterministic score), `criticalCount`, `warningCount`, `issues[]`, and semicolon-joined `issuesSummary`.
 
-A run-level **`SUMMARY`** JSON object is also saved to the default Key-Value Store with totals, top recurring issue codes, and average readiness score.
+A run-level **`SUMMARY`** JSON object is also saved to the default Key-Value Store with totals, top recurring issue codes, average readiness score, `ucpReadyOrigins`, `llmsTxtCustomOrigins`, and `agenticProductReadyCount`.
 
 ---
 
@@ -95,7 +102,12 @@ Provide at least one URL source (`sitemapUrl`, `urls`, or `csvUrl`):
   "productPrice": "999",
   "productCurrency": "INR",
   "productAvailability": "InStock",
+  "productGtin": "8901234567890",
+  "hasAggregateRating": true,
+  "hasShippingDetails": true,
+  "hasReturnPolicy": true,
   "missingProductSchemaFields": [],
+  "missingAgenticProductFields": [],
   "title": "Sample Item | Example Store",
   "titleLength": 27,
   "metaDescription": "Lightweight everyday essential designed for daily comfort.",
@@ -104,13 +116,26 @@ Provide at least one URL source (`sitemapUrl`, `urls`, or `csvUrl`):
   "canonicalMatchesFinal": true,
   "metaRobots": "",
   "isIndexable": true,
+  "ucpProfileStatus": 200,
+  "hasValidUcpProfile": true,
+  "ucpCapabilities": ["dev.ucp.shopping.checkout"],
+  "llmsTxtStatus": 200,
+  "hasLlmsTxt": true,
+  "llmsTxtSource": "CUSTOM",
+  "agenticCommerceReady": true,
   "robotsTxtStatus": 200,
   "inSitemap": true,
   "allowsGooglebot": true,
-  "allowsGptBot": true,
-  "allowsPerplexityBot": true,
-  "allowsClaudeBot": true,
   "allowsOaiSearchBot": true,
+  "allowsChatGptUser": true,
+  "allowsPerplexityBot": true,
+  "allowsPerplexityUser": true,
+  "allowsClaudeSearchBot": true,
+  "allowsClaudeUser": true,
+  "allowsGptBot": false,
+  "allowsClaudeBot": false,
+  "allowsGoogleExtended": false,
+  "allowsAmazonbot": false,
   "readinessScore": 100,
   "criticalCount": 0,
   "warningCount": 0,
@@ -135,4 +160,4 @@ Provide at least one URL source (`sitemapUrl`, `urls`, or `csvUrl`):
 - **SSRF & DNS Rebinding Protection:** Blocks `localhost`, loopback (`127.0.0.0/8`, `::1`), RFC1918 private networks, link-local / cloud metadata (`169.254.169.254`), obfuscated numeric/hex IPs, non-`http`/`https` schemes, embedded credentials, and non-standard ports. Outbound HTTP(S) connections are **pinned directly to the DNS-validated public IP** (via `undici` custom `connect.lookup`, preserving TLS SNI and `Host` header) and every manual redirect hop is revalidated.
 - **Full-Body Timeouts & Retries:** Enforces strict `<= 10,000ms` per-request timeouts whose `AbortController` stays active through the entire response body read (preventing stalled streams from hanging), capped response streaming, bounded concurrency, and polite backoff on transient `429`/`5xx` responses.
 - **Static HTML Only:** Because no headless browser is used, tags or JSON-LD injected solely via client-side JavaScript after load will not appear—note that search/social preview crawlers (such as WhatsApp) typically inspect static server-rendered HTML as well.
-- **No Automatic Edits or Ranking Guarantees:** This Actor produces deterministic diagnostic reports only. It does not modify your storefront, force WhatsApp/search crawler cache refreshes, or guarantee search rankings or conversions.
+- **No Automatic Edits, Checkout Execution, or Ranking Guarantees:** This Actor produces deterministic read-only diagnostic reports only. It does not edit your storefront, publish `/llms.txt` or `/.well-known/ucp`, execute agentic checkouts, force crawler cache refreshes, or guarantee rankings or sales.

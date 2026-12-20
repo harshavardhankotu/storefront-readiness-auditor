@@ -1,4 +1,5 @@
 import { load } from 'cheerio';
+import { AgenticDiscoveryCache } from './agentic-discovery-cache.js';
 import { SafeHttpClient } from './http-client.js';
 import { isBotAllowedByRobots, RobotsCache } from './robots-cache.js';
 import {
@@ -15,9 +16,11 @@ import {
 export interface AuditPageOptions {
   client: SafeHttpClient;
   robotsCache: RobotsCache;
+  agenticDiscoveryCache?: AgenticDiscoveryCache;
   checkOgImageSize: boolean;
   sitemapUrls?: Set<string>;
   userAgent?: string;
+  signal?: AbortSignal;
 }
 
 interface ProductExtraction {
@@ -26,7 +29,12 @@ interface ProductExtraction {
   productPrice: string;
   productCurrency: string;
   productAvailability: string;
+  productGtin: string;
+  hasAggregateRating: boolean;
+  hasShippingDetails: boolean;
+  hasReturnPolicy: boolean;
   missingProductSchemaFields: string[];
+  missingAgenticProductFields: string[];
 }
 
 function normalizeUrlForComparison(raw: string): string {
@@ -97,6 +105,23 @@ function firstNonEmptyString(val: unknown): string {
   return '';
 }
 
+function hasNonEmptyObjectOrArray(val: unknown): boolean {
+  if (Array.isArray(val)) {
+    return val.some((item) => item && typeof item === 'object');
+  }
+  return Boolean(val && typeof val === 'object' && Object.keys(val as Record<string, unknown>).length > 0);
+}
+
+function hasValidAggregateRating(val: unknown): boolean {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+  const rec = val as Record<string, unknown>;
+  return Boolean(
+    firstNonEmptyString(rec.ratingValue) ||
+      firstNonEmptyString(rec.reviewCount) ||
+      firstNonEmptyString(rec.ratingCount)
+  );
+}
+
 function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtraction {
   const productNode = nodes.find((n) =>
     extractNodeTypes(n).some((t) => t.toLowerCase() === 'product' || t.toLowerCase() === 'productgroup')
@@ -109,7 +134,12 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
       productPrice: '',
       productCurrency: '',
       productAvailability: '',
-      missingProductSchemaFields: []
+      productGtin: '',
+      hasAggregateRating: false,
+      hasShippingDetails: false,
+      hasReturnPolicy: false,
+      missingProductSchemaFields: [],
+      missingAgenticProductFields: []
     };
   }
 
@@ -133,11 +163,43 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
     ? rawAvailability.replace(/^https?:\/\/schema\.org\//i, '')
     : '';
 
+  const productGtin =
+    firstNonEmptyString(
+      productNode.gtin ??
+        productNode.gtin14 ??
+        productNode.gtin13 ??
+        productNode.gtin12 ??
+        productNode.gtin8 ??
+        productNode.mpn ??
+        productNode.sku ??
+        offerNode?.gtin ??
+        offerNode?.gtin13 ??
+        offerNode?.gtin12 ??
+        offerNode?.gtin8 ??
+        offerNode?.mpn ??
+        offerNode?.sku
+    );
+  const hasAggregateRating = hasValidAggregateRating(productNode.aggregateRating);
+  const hasShippingDetails =
+    hasNonEmptyObjectOrArray(offerNode?.shippingDetails) ||
+    hasNonEmptyObjectOrArray(productNode.shippingDetails);
+  const hasReturnPolicy =
+    hasNonEmptyObjectOrArray(offerNode?.hasMerchantReturnPolicy) ||
+    hasNonEmptyObjectOrArray(productNode.hasMerchantReturnPolicy);
+
   const missing: string[] = [];
   if (!productName) missing.push('name');
   if (!productImage) missing.push('image');
   if (!productPrice) missing.push('offers.price');
   if (!productAvailability) missing.push('offers.availability');
+
+  const missingAgentic: string[] = [];
+  if (!productPrice) missingAgentic.push('price');
+  if (!productAvailability) missingAgentic.push('availability');
+  if (!productGtin) missingAgentic.push('gtin');
+  if (!hasAggregateRating) missingAgentic.push('aggregateRating');
+  if (!hasShippingDetails) missingAgentic.push('shippingDetails');
+  if (!hasReturnPolicy) missingAgentic.push('hasMerchantReturnPolicy');
 
   return {
     hasProductJsonLd: true,
@@ -145,7 +207,12 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
     productPrice,
     productCurrency,
     productAvailability,
-    missingProductSchemaFields: missing
+    productGtin,
+    hasAggregateRating,
+    hasShippingDetails,
+    hasReturnPolicy,
+    missingProductSchemaFields: missing,
+    missingAgenticProductFields: missingAgentic
   };
 }
 
@@ -209,7 +276,12 @@ function buildErrorRecord(
     productPrice: '',
     productCurrency: '',
     productAvailability: '',
+    productGtin: '',
+    hasAggregateRating: false,
+    hasShippingDetails: false,
+    hasReturnPolicy: false,
     missingProductSchemaFields: [],
+    missingAgenticProductFields: [],
     title: '',
     titleLength: 0,
     metaDescription: '',
@@ -218,13 +290,26 @@ function buildErrorRecord(
     canonicalMatchesFinal: false,
     metaRobots: '',
     isIndexable: false,
+    ucpProfileStatus: null,
+    hasValidUcpProfile: false,
+    ucpCapabilities: [],
+    llmsTxtStatus: null,
+    hasLlmsTxt: false,
+    llmsTxtSource: 'NONE',
+    agenticCommerceReady: false,
     robotsTxtStatus: null,
     inSitemap,
     allowsGooglebot: false,
-    allowsGptBot: false,
-    allowsPerplexityBot: false,
-    allowsClaudeBot: false,
     allowsOaiSearchBot: false,
+    allowsChatGptUser: false,
+    allowsPerplexityBot: false,
+    allowsPerplexityUser: false,
+    allowsClaudeSearchBot: false,
+    allowsClaudeUser: false,
+    allowsGptBot: false,
+    allowsClaudeBot: false,
+    allowsGoogleExtended: false,
+    allowsAmazonbot: false,
     readinessScore: 0,
     criticalCount: 1,
     warningCount: 0,
@@ -246,7 +331,8 @@ export async function auditStorefrontUrl(
     res = await options.client.fetch(targetUrl, {
       maxRedirects: 5,
       maxBytes: 2 * 1024 * 1024,
-      userAgent: options.userAgent
+      userAgent: options.userAgent,
+      signal: options.signal
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -690,24 +776,55 @@ export async function auditStorefrontUrl(
       message: 'No application/ld+json structured data found on page.',
       evidence: '0 JSON-LD script blocks.'
     });
-  } else if (productInfo.hasProductJsonLd && productInfo.missingProductSchemaFields.length > 0) {
-    issues.push({
-      code: 'PRODUCT_SCHEMA_INCOMPLETE',
-      severity: 'WARNING',
-      category: 'SCHEMA',
-      message: 'Product JSON-LD is missing recommended rich-result fields.',
-      evidence: `Missing: ${productInfo.missingProductSchemaFields.join(', ')}`
-    });
+  } else if (productInfo.hasProductJsonLd) {
+    if (productInfo.missingProductSchemaFields.length > 0) {
+      issues.push({
+        code: 'PRODUCT_SCHEMA_INCOMPLETE',
+        severity: 'WARNING',
+        category: 'SCHEMA',
+        message: 'Product JSON-LD is missing recommended rich-result fields.',
+        evidence: `Missing: ${productInfo.missingProductSchemaFields.join(', ')}`
+      });
+    }
+    if (productInfo.missingAgenticProductFields.length > 0) {
+      issues.push({
+        code: 'AGENTIC_PRODUCT_SCHEMA_INCOMPLETE',
+        severity: 'WARNING',
+        category: 'AGENTIC_COMMERCE',
+        message: 'Product JSON-LD is missing deciding agentic-commerce fields.',
+        evidence: `Missing: ${productInfo.missingAgenticProductFields.join(', ')}`
+      });
+    }
   }
 
-  // Domain-level robots.txt & AI crawler checks (cached once per origin)
-  const robots = await options.robotsCache.getForOrigin(parsedFinal.origin, options.client);
+  // Domain-level robots.txt, /.well-known/ucp, and /llms.txt (each cached once per origin)
+  const [robots, agentic] = await Promise.all([
+    options.robotsCache.getForOrigin(parsedFinal.origin, options.client, { signal: options.signal }),
+    options.agenticDiscoveryCache
+      ? options.agenticDiscoveryCache.getForOrigin(parsedFinal.origin, options.client, { signal: options.signal })
+      : Promise.resolve({
+          ucpProfileStatus: null,
+          hasValidUcpProfile: false,
+          ucpCapabilities: [],
+          llmsTxtStatus: null,
+          hasLlmsTxt: false,
+          llmsTxtSource: 'NONE' as const
+        })
+  ]);
   const pathWithSearch = `${parsedFinal.pathname}${parsedFinal.search}`;
   const allowsGooglebot = isBotAllowedByRobots(robots.parsed, 'Googlebot', pathWithSearch);
-  const allowsGptBot = isBotAllowedByRobots(robots.parsed, 'GPTBot', pathWithSearch);
-  const allowsPerplexityBot = isBotAllowedByRobots(robots.parsed, 'PerplexityBot', pathWithSearch);
-  const allowsClaudeBot = isBotAllowedByRobots(robots.parsed, 'ClaudeBot', pathWithSearch);
+  // AI Shopping / Search Agents
   const allowsOaiSearchBot = isBotAllowedByRobots(robots.parsed, 'OAI-SearchBot', pathWithSearch);
+  const allowsChatGptUser = isBotAllowedByRobots(robots.parsed, 'ChatGPT-User', pathWithSearch);
+  const allowsPerplexityBot = isBotAllowedByRobots(robots.parsed, 'PerplexityBot', pathWithSearch);
+  const allowsPerplexityUser = isBotAllowedByRobots(robots.parsed, 'Perplexity-User', pathWithSearch);
+  const allowsClaudeSearchBot = isBotAllowedByRobots(robots.parsed, 'Claude-SearchBot', pathWithSearch);
+  const allowsClaudeUser = isBotAllowedByRobots(robots.parsed, 'Claude-User', pathWithSearch);
+  // AI Training Crawlers
+  const allowsGptBot = isBotAllowedByRobots(robots.parsed, 'GPTBot', pathWithSearch);
+  const allowsClaudeBot = isBotAllowedByRobots(robots.parsed, 'ClaudeBot', pathWithSearch);
+  const allowsGoogleExtended = isBotAllowedByRobots(robots.parsed, 'Google-Extended', pathWithSearch);
+  const allowsAmazonbot = isBotAllowedByRobots(robots.parsed, 'Amazonbot', pathWithSearch);
 
   if (!allowsGooglebot) {
     issues.push({
@@ -718,20 +835,75 @@ export async function auditStorefrontUrl(
       evidence: `Disallowed path: ${pathWithSearch}`
     });
   }
-  const blockedAiBots: string[] = [];
-  if (!allowsGptBot) blockedAiBots.push('GPTBot');
-  if (!allowsPerplexityBot) blockedAiBots.push('PerplexityBot');
-  if (!allowsClaudeBot) blockedAiBots.push('ClaudeBot');
-  if (!allowsOaiSearchBot) blockedAiBots.push('OAI-SearchBot');
-  if (blockedAiBots.length > 0) {
+
+  const blockedShoppingAgents: string[] = [];
+  if (!allowsOaiSearchBot) blockedShoppingAgents.push('OAI-SearchBot');
+  if (!allowsChatGptUser) blockedShoppingAgents.push('ChatGPT-User');
+  if (!allowsPerplexityBot) blockedShoppingAgents.push('PerplexityBot');
+  if (!allowsPerplexityUser) blockedShoppingAgents.push('Perplexity-User');
+  if (!allowsClaudeSearchBot) blockedShoppingAgents.push('Claude-SearchBot');
+  if (!allowsClaudeUser) blockedShoppingAgents.push('Claude-User');
+  if (blockedShoppingAgents.length > 0) {
     issues.push({
-      code: 'ROBOTS_BLOCKS_AI_CRAWLERS',
+      code: 'ROBOTS_BLOCKS_AI_SHOPPING_AGENTS',
       severity: 'WARNING',
-      category: 'CRAWLABILITY',
-      message: `robots.txt blocks AI search crawler(s): ${blockedAiBots.join(', ')}.`,
+      category: 'AGENTIC_COMMERCE',
+      message: `robots.txt blocks AI shopping/search agent(s): ${blockedShoppingAgents.join(', ')}.`,
       evidence: `Disallowed path: ${pathWithSearch}`
     });
   }
+
+  const blockedTrainingCrawlers: string[] = [];
+  if (!allowsGptBot) blockedTrainingCrawlers.push('GPTBot');
+  if (!allowsClaudeBot) blockedTrainingCrawlers.push('ClaudeBot');
+  if (!allowsGoogleExtended) blockedTrainingCrawlers.push('Google-Extended');
+  if (!allowsAmazonbot) blockedTrainingCrawlers.push('Amazonbot');
+  if (blockedTrainingCrawlers.length > 0) {
+    issues.push({
+      code: 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS',
+      severity: 'WARNING',
+      category: 'CRAWLABILITY',
+      message: `robots.txt blocks AI training crawler(s): ${blockedTrainingCrawlers.join(', ')}.`,
+      evidence: `Disallowed path: ${pathWithSearch}`
+    });
+  }
+
+  if (options.agenticDiscoveryCache) {
+    if (!agentic.hasValidUcpProfile) {
+      issues.push({
+        code: 'UCP_PROFILE_MISSING_OR_INVALID',
+        severity: 'WARNING',
+        category: 'AGENTIC_COMMERCE',
+        message: 'Storefront does not expose a valid JSON profile at /.well-known/ucp.',
+        evidence: `HTTP ${agentic.ucpProfileStatus ?? 'UNKNOWN'}`
+      });
+    }
+    if (!agentic.hasLlmsTxt) {
+      issues.push({
+        code: 'LLMS_TXT_MISSING',
+        severity: 'WARNING',
+        category: 'AGENTIC_COMMERCE',
+        message: 'Storefront does not expose a valid plain-text /llms.txt file.',
+        evidence: `HTTP ${agentic.llmsTxtStatus ?? 'UNKNOWN'}`
+      });
+    } else if (agentic.llmsTxtSource === 'SHOPIFY_DEFAULT') {
+      issues.push({
+        code: 'LLMS_TXT_SHOPIFY_DEFAULT',
+        severity: 'WARNING',
+        category: 'AGENTIC_COMMERCE',
+        message: '/llms.txt matches Shopify’s default auto-generated template instead of custom merchant guidance.',
+        evidence: 'llmsTxtSource=SHOPIFY_DEFAULT'
+      });
+    }
+  }
+
+  const agenticCommerceReady = Boolean(
+    productInfo.hasProductJsonLd &&
+      productInfo.missingAgenticProductFields.length === 0 &&
+      agentic.hasValidUcpProfile &&
+      agentic.hasLlmsTxt &&
+      blockedShoppingAgents.length === 0
+  );
 
   const isIndexable = res.status >= 200 && res.status < 300 && !hasNoindex && allowsGooglebot;
   const criticalCount = issues.filter((i) => i.severity === 'CRITICAL').length;
@@ -771,7 +943,12 @@ export async function auditStorefrontUrl(
     productPrice: productInfo.productPrice,
     productCurrency: productInfo.productCurrency,
     productAvailability: productInfo.productAvailability,
+    productGtin: productInfo.productGtin,
+    hasAggregateRating: productInfo.hasAggregateRating,
+    hasShippingDetails: productInfo.hasShippingDetails,
+    hasReturnPolicy: productInfo.hasReturnPolicy,
     missingProductSchemaFields: productInfo.missingProductSchemaFields,
+    missingAgenticProductFields: productInfo.missingAgenticProductFields,
     title,
     titleLength,
     metaDescription,
@@ -780,13 +957,26 @@ export async function auditStorefrontUrl(
     canonicalMatchesFinal,
     metaRobots,
     isIndexable,
+    ucpProfileStatus: agentic.ucpProfileStatus,
+    hasValidUcpProfile: agentic.hasValidUcpProfile,
+    ucpCapabilities: agentic.ucpCapabilities,
+    llmsTxtStatus: agentic.llmsTxtStatus,
+    hasLlmsTxt: agentic.hasLlmsTxt,
+    llmsTxtSource: agentic.llmsTxtSource,
+    agenticCommerceReady,
     robotsTxtStatus: robots.status,
     inSitemap,
     allowsGooglebot,
-    allowsGptBot,
-    allowsPerplexityBot,
-    allowsClaudeBot,
     allowsOaiSearchBot,
+    allowsChatGptUser,
+    allowsPerplexityBot,
+    allowsPerplexityUser,
+    allowsClaudeSearchBot,
+    allowsClaudeUser,
+    allowsGptBot,
+    allowsClaudeBot,
+    allowsGoogleExtended,
+    allowsAmazonbot,
     readinessScore,
     criticalCount,
     warningCount,

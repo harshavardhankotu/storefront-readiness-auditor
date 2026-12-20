@@ -1,0 +1,631 @@
+import { load } from 'cheerio';
+import { SafeHttpClient } from './http-client.js';
+import { isBotAllowedByRobots, RobotsCache } from './robots-cache.js';
+import {
+  type AuditIssue,
+  type StorefrontAuditRecord,
+  WHATSAPP_MAX_OG_IMAGE_BYTES
+} from './types.js';
+
+export interface AuditPageOptions {
+  client: SafeHttpClient;
+  robotsCache: RobotsCache;
+  checkOgImageSize: boolean;
+  sitemapUrls?: Set<string>;
+  userAgent?: string;
+}
+
+interface ProductExtraction {
+  hasProductJsonLd: boolean;
+  productName: string;
+  productPrice: string;
+  productCurrency: string;
+  productAvailability: string;
+  missingProductSchemaFields: string[];
+}
+
+function normalizeUrlForComparison(raw: string): string {
+  try {
+    const u = new URL(raw.trim());
+    u.hash = '';
+    const pathname = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
+    return `${u.protocol}//${u.host.toLowerCase()}${pathname}${u.search}`;
+  } catch {
+    return raw.trim();
+  }
+}
+
+function resolveMaybeRelativeUrl(raw: string, baseUrl: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed, baseUrl).toString();
+  } catch {
+    return trimmed;
+  }
+}
+
+function flattenJsonLdNodes(node: unknown, out: Record<string, unknown>[]): void {
+  if (!node) return;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      flattenJsonLdNodes(item, out);
+    }
+    return;
+  }
+  if (typeof node === 'object') {
+    const rec = node as Record<string, unknown>;
+    out.push(rec);
+    if (Array.isArray(rec['@graph'])) {
+      flattenJsonLdNodes(rec['@graph'], out);
+    }
+  }
+}
+
+function extractNodeTypes(node: Record<string, unknown>): string[] {
+  const rawType = node['@type'];
+  if (typeof rawType === 'string' && rawType.trim()) {
+    return [rawType.trim()];
+  }
+  if (Array.isArray(rawType)) {
+    return rawType
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .map((t) => t.trim());
+  }
+  return [];
+}
+
+function firstNonEmptyString(val: unknown): string {
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  if (Array.isArray(val)) {
+    for (const item of val) {
+      const str = firstNonEmptyString(item);
+      if (str) return str;
+    }
+  }
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.url === 'string') return rec.url.trim();
+    if (typeof rec.contentUrl === 'string') return rec.contentUrl.trim();
+  }
+  return '';
+}
+
+function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtraction {
+  const productNode = nodes.find((n) =>
+    extractNodeTypes(n).some((t) => t.toLowerCase() === 'product' || t.toLowerCase() === 'productgroup')
+  );
+
+  if (!productNode) {
+    return {
+      hasProductJsonLd: false,
+      productName: '',
+      productPrice: '',
+      productCurrency: '',
+      productAvailability: '',
+      missingProductSchemaFields: []
+    };
+  }
+
+  const productName = firstNonEmptyString(productNode.name);
+  const productImage = firstNonEmptyString(productNode.image);
+
+  let offerNode: Record<string, unknown> | null = null;
+  const rawOffers = productNode.offers;
+  if (Array.isArray(rawOffers)) {
+    offerNode = (rawOffers.find((o) => o && typeof o === 'object') as Record<string, unknown>) ?? null;
+  } else if (rawOffers && typeof rawOffers === 'object') {
+    offerNode = rawOffers as Record<string, unknown>;
+  }
+
+  const productPrice = offerNode
+    ? firstNonEmptyString(offerNode.price ?? offerNode.lowPrice ?? offerNode.highPrice)
+    : '';
+  const productCurrency = offerNode ? firstNonEmptyString(offerNode.priceCurrency) : '';
+  const rawAvailability = offerNode ? firstNonEmptyString(offerNode.availability) : '';
+  const productAvailability = rawAvailability
+    ? rawAvailability.replace(/^https?:\/\/schema\.org\//i, '')
+    : '';
+
+  const missing: string[] = [];
+  if (!productName) missing.push('name');
+  if (!productImage) missing.push('image');
+  if (!productPrice) missing.push('offers.price');
+  if (!productAvailability) missing.push('offers.availability');
+
+  return {
+    hasProductJsonLd: true,
+    productName,
+    productPrice,
+    productCurrency,
+    productAvailability,
+    missingProductSchemaFields: missing
+  };
+}
+
+function calculateReadinessScore(issues: AuditIssue[]): number {
+  let score = 100;
+  for (const issue of issues) {
+    if (issue.severity === 'CRITICAL') {
+      score -= 18;
+    } else {
+      score -= 6;
+    }
+  }
+  return Math.max(0, Math.min(100, score));
+}
+
+function buildErrorRecord(
+  url: string,
+  responseTimeMs: number,
+  errorMessage: string,
+  inSitemap: boolean
+): StorefrontAuditRecord {
+  const issues: AuditIssue[] = [
+    {
+      code: 'FETCH_FAILED',
+      severity: 'CRITICAL',
+      category: 'FETCH',
+      message: 'Failed to fetch URL safely within timeout and SSRF rules.',
+      evidence: errorMessage.slice(0, 240)
+    }
+  ];
+  return {
+    url,
+    finalUrl: url,
+    httpStatus: null,
+    redirectHops: 0,
+    responseTimeMs,
+    contentType: '',
+    ogTitle: '',
+    ogDescription: '',
+    ogImage: '',
+    ogImageIsHttps: false,
+    ogImageStatus: null,
+    ogImageContentType: '',
+    ogImageBytes: null,
+    ogImageOversizedForWhatsApp: false,
+    whatsappPreviewReady: false,
+    jsonLdBlockCount: 0,
+    jsonLdInvalidCount: 0,
+    jsonLdTypes: [],
+    hasProductJsonLd: false,
+    productName: '',
+    productPrice: '',
+    productCurrency: '',
+    productAvailability: '',
+    missingProductSchemaFields: [],
+    title: '',
+    titleLength: 0,
+    metaDescription: '',
+    metaDescriptionLength: 0,
+    canonicalUrl: '',
+    canonicalMatchesFinal: false,
+    metaRobots: '',
+    isIndexable: false,
+    robotsTxtStatus: null,
+    inSitemap,
+    allowsGooglebot: false,
+    allowsGptBot: false,
+    allowsPerplexityBot: false,
+    allowsClaudeBot: false,
+    allowsOaiSearchBot: false,
+    readinessScore: 0,
+    criticalCount: 1,
+    warningCount: 0,
+    issues,
+    issuesSummary: issues.map((i) => `${i.severity}:${i.code}`).join('; ')
+  };
+}
+
+export async function auditStorefrontUrl(
+  targetUrl: string,
+  options: AuditPageOptions
+): Promise<StorefrontAuditRecord> {
+  const startedAt = Date.now();
+  const inSitemap = Boolean(options.sitemapUrls?.has(targetUrl));
+  const issues: AuditIssue[] = [];
+
+  let res;
+  try {
+    res = await options.client.fetch(targetUrl, {
+      maxRedirects: 5,
+      maxBytes: 2 * 1024 * 1024,
+      userAgent: options.userAgent
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return buildErrorRecord(targetUrl, Date.now() - startedAt, msg, inSitemap);
+  }
+
+  const finalUrl = res.finalUrl;
+  const parsedFinal = new URL(finalUrl);
+
+  if (res.status >= 400) {
+    issues.push({
+      code: 'HTTP_ERROR',
+      severity: 'CRITICAL',
+      category: 'FETCH',
+      message: `Page returned HTTP ${res.status}.`,
+      evidence: `${finalUrl} responded with HTTP ${res.status}.`
+    });
+  }
+  if (res.redirectHops > 2) {
+    issues.push({
+      code: 'TOO_MANY_REDIRECTS_CHAIN',
+      severity: 'WARNING',
+      category: 'FETCH',
+      message: `URL redirected ${res.redirectHops} times before settling.`,
+      evidence: `${targetUrl} -> ${finalUrl} (${res.redirectHops} hops).`
+    });
+  }
+  if (res.contentType && !/text\/html|application\/xhtml\+xml/i.test(res.contentType)) {
+    issues.push({
+      code: 'NON_HTML_CONTENT_TYPE',
+      severity: 'CRITICAL',
+      category: 'FETCH',
+      message: 'Response Content-Type is not HTML.',
+      evidence: `Content-Type: ${res.contentType}`
+    });
+  }
+
+  const $ = load(res.body || '');
+
+  // Core SEO & Canonical
+  const title = $('title').first().text().replace(/\s+/g, ' ').trim();
+  const titleLength = title.length;
+  const metaDescription = (
+    $('meta[name="description"]').attr('content') ??
+    $('meta[name="Description"]').attr('content') ??
+    ''
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const metaDescriptionLength = metaDescription.length;
+  const rawCanonical = ($('link[rel="canonical"]').attr('href') ?? '').trim();
+  const canonicalUrl = rawCanonical ? resolveMaybeRelativeUrl(rawCanonical, finalUrl) : '';
+  const canonicalMatchesFinal = Boolean(
+    canonicalUrl && normalizeUrlForComparison(canonicalUrl) === normalizeUrlForComparison(finalUrl)
+  );
+  const metaRobots = (
+    $('meta[name="robots"]').attr('content') ??
+    $('meta[name="googlebot"]').attr('content') ??
+    ''
+  )
+    .trim()
+    .toLowerCase();
+  const hasNoindex = /\bnoindex\b/i.test(metaRobots);
+
+  if (!title) {
+    issues.push({
+      code: 'MISSING_TITLE',
+      severity: 'CRITICAL',
+      category: 'SEO',
+      message: 'Missing HTML <title> tag.',
+      evidence: 'No <title> element found.'
+    });
+  } else if (titleLength < 15) {
+    issues.push({
+      code: 'TITLE_TOO_SHORT',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'HTML <title> is shorter than 15 characters.',
+      evidence: `Length=${titleLength}: "${title}"`
+    });
+  } else if (titleLength > 70) {
+    issues.push({
+      code: 'TITLE_TOO_LONG',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'HTML <title> exceeds 70 characters and may truncate in SERPs.',
+      evidence: `Length=${titleLength}`
+    });
+  }
+
+  if (!metaDescription) {
+    issues.push({
+      code: 'MISSING_META_DESCRIPTION',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'Missing <meta name="description"> tag.',
+      evidence: 'No meta description element found.'
+    });
+  } else if (metaDescriptionLength < 50 || metaDescriptionLength > 165) {
+    issues.push({
+      code: 'META_DESCRIPTION_LENGTH',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'Meta description length is outside the 50–165 character range.',
+      evidence: `Length=${metaDescriptionLength}`
+    });
+  }
+
+  if (!canonicalUrl) {
+    issues.push({
+      code: 'MISSING_CANONICAL',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'Missing <link rel="canonical"> tag.',
+      evidence: 'No canonical link tag found.'
+    });
+  } else if (!canonicalMatchesFinal) {
+    issues.push({
+      code: 'CANONICAL_MISMATCH',
+      severity: 'WARNING',
+      category: 'SEO',
+      message: 'Canonical URL does not match the final resolved URL.',
+      evidence: `canonical=${canonicalUrl}, final=${finalUrl}`
+    });
+  }
+
+  if (hasNoindex) {
+    issues.push({
+      code: 'META_NOINDEX',
+      severity: 'CRITICAL',
+      category: 'CRAWLABILITY',
+      message: 'Page declares noindex in meta robots directive.',
+      evidence: `meta robots="${metaRobots}"`
+    });
+  }
+
+  // Open Graph & WhatsApp Preview
+  const ogTitle = (
+    $('meta[property="og:title"]').attr('content') ??
+    $('meta[name="og:title"]').attr('content') ??
+    ''
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const ogDescription = (
+    $('meta[property="og:description"]').attr('content') ??
+    $('meta[name="og:description"]').attr('content') ??
+    ''
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+  const rawOgImage = (
+    $('meta[property="og:image"]').attr('content') ??
+    $('meta[property="og:image:secure_url"]').attr('content') ??
+    $('meta[name="og:image"]').attr('content') ??
+    ''
+  ).trim();
+  const ogImage = rawOgImage ? resolveMaybeRelativeUrl(rawOgImage, finalUrl) : '';
+  const ogImageIsHttps = ogImage.toLowerCase().startsWith('https://');
+
+  if (!ogTitle) {
+    issues.push({
+      code: 'MISSING_OG_TITLE',
+      severity: 'WARNING',
+      category: 'OG_WHATSAPP',
+      message: 'Missing og:title metadata.',
+      evidence: 'No <meta property="og:title"> found.'
+    });
+  }
+  if (!ogDescription) {
+    issues.push({
+      code: 'MISSING_OG_DESCRIPTION',
+      severity: 'WARNING',
+      category: 'OG_WHATSAPP',
+      message: 'Missing og:description metadata.',
+      evidence: 'No <meta property="og:description"> found.'
+    });
+  }
+
+  let ogImageStatus: number | null = null;
+  let ogImageContentType = '';
+  let ogImageBytes: number | null = null;
+  let ogImageOversizedForWhatsApp = false;
+
+  if (!ogImage) {
+    issues.push({
+      code: 'MISSING_OG_IMAGE',
+      severity: 'CRITICAL',
+      category: 'OG_WHATSAPP',
+      message: 'Missing og:image metadata; WhatsApp and social previews will render without an image.',
+      evidence: 'No <meta property="og:image"> found.'
+    });
+  } else {
+    if (!ogImageIsHttps) {
+      issues.push({
+        code: 'OG_IMAGE_NOT_HTTPS',
+        severity: 'WARNING',
+        category: 'OG_WHATSAPP',
+        message: 'og:image URL does not use HTTPS.',
+        evidence: ogImage
+      });
+    }
+
+    if (options.checkOgImageSize) {
+      const probe = await options.client.probeOgImage(ogImage, {
+        userAgent: options.userAgent
+      });
+      ogImageStatus = probe.status;
+      ogImageContentType = probe.contentType;
+      ogImageBytes = probe.bytes;
+      ogImageOversizedForWhatsApp = probe.oversizedForWhatsApp;
+
+      if (probe.status !== 200) {
+        issues.push({
+          code: 'OG_IMAGE_BROKEN',
+          severity: 'CRITICAL',
+          category: 'OG_WHATSAPP',
+          message: 'og:image URL could not be fetched with HTTP 200.',
+          evidence: probe.error
+            ? `${ogImage} (${probe.error})`
+            : `${ogImage} returned HTTP ${probe.status ?? 'UNKNOWN'}.`
+        });
+      } else if (probe.contentType && !probe.contentType.startsWith('image/')) {
+        issues.push({
+          code: 'OG_IMAGE_BAD_CONTENT_TYPE',
+          severity: 'CRITICAL',
+          category: 'OG_WHATSAPP',
+          message: 'og:image did not return an image/* Content-Type.',
+          evidence: `Content-Type: ${probe.contentType}`
+        });
+      }
+
+      if (probe.oversizedForWhatsApp) {
+        issues.push({
+          code: 'OG_IMAGE_OVERSIZED_WHATSAPP',
+          severity: 'WARNING',
+          category: 'OG_WHATSAPP',
+          message: `og:image exceeds WhatsApp's 300 KB (${WHATSAPP_MAX_OG_IMAGE_BYTES} bytes) preview threshold.`,
+          evidence: `${probe.bytes ?? '>' + WHATSAPP_MAX_OG_IMAGE_BYTES} bytes at ${ogImage}`
+        });
+      }
+    }
+  }
+
+  const ogImageReachableOk = !options.checkOgImageSize
+    ? true
+    : ogImageStatus === 200 &&
+      (!ogImageContentType || ogImageContentType.startsWith('image/'));
+  const whatsappPreviewReady = Boolean(
+    ogTitle &&
+      ogDescription &&
+      ogImage &&
+      ogImageIsHttps &&
+      ogImageReachableOk &&
+      !ogImageOversizedForWhatsApp
+  );
+
+  // Structured Data (JSON-LD)
+  const jsonLdScripts = $('script[type="application/ld+json"]')
+    .map((_, el) => $(el).html()?.trim() ?? '')
+    .get()
+    .filter(Boolean);
+  const jsonLdBlockCount = jsonLdScripts.length;
+  let jsonLdInvalidCount = 0;
+  const parsedNodes: Record<string, unknown>[] = [];
+  const typeSet = new Set<string>();
+
+  for (let i = 0; i < jsonLdScripts.length; i++) {
+    const raw = jsonLdScripts[i];
+    try {
+      const parsed = JSON.parse(raw);
+      flattenJsonLdNodes(parsed, parsedNodes);
+    } catch (err) {
+      jsonLdInvalidCount += 1;
+      issues.push({
+        code: 'JSON_LD_INVALID_SYNTAX',
+        severity: 'CRITICAL',
+        category: 'SCHEMA',
+        message: `JSON-LD block #${i + 1} failed JSON parsing.`,
+        evidence: err instanceof Error ? err.message.slice(0, 160) : 'Invalid JSON'
+      });
+    }
+  }
+
+  for (const node of parsedNodes) {
+    for (const t of extractNodeTypes(node)) {
+      typeSet.add(t);
+    }
+  }
+
+  const jsonLdTypes = Array.from(typeSet);
+  const productInfo = extractProductSchema(parsedNodes);
+
+  if (jsonLdBlockCount === 0) {
+    issues.push({
+      code: 'JSON_LD_MISSING',
+      severity: 'WARNING',
+      category: 'SCHEMA',
+      message: 'No application/ld+json structured data found on page.',
+      evidence: '0 JSON-LD script blocks.'
+    });
+  } else if (productInfo.hasProductJsonLd && productInfo.missingProductSchemaFields.length > 0) {
+    issues.push({
+      code: 'PRODUCT_SCHEMA_INCOMPLETE',
+      severity: 'WARNING',
+      category: 'SCHEMA',
+      message: 'Product JSON-LD is missing recommended rich-result fields.',
+      evidence: `Missing: ${productInfo.missingProductSchemaFields.join(', ')}`
+    });
+  }
+
+  // Domain-level robots.txt & AI crawler checks (cached once per origin)
+  const robots = await options.robotsCache.getForOrigin(parsedFinal.origin, options.client);
+  const pathWithSearch = `${parsedFinal.pathname}${parsedFinal.search}`;
+  const allowsGooglebot = isBotAllowedByRobots(robots.parsed, 'Googlebot', pathWithSearch);
+  const allowsGptBot = isBotAllowedByRobots(robots.parsed, 'GPTBot', pathWithSearch);
+  const allowsPerplexityBot = isBotAllowedByRobots(robots.parsed, 'PerplexityBot', pathWithSearch);
+  const allowsClaudeBot = isBotAllowedByRobots(robots.parsed, 'ClaudeBot', pathWithSearch);
+  const allowsOaiSearchBot = isBotAllowedByRobots(robots.parsed, 'OAI-SearchBot', pathWithSearch);
+
+  if (!allowsGooglebot) {
+    issues.push({
+      code: 'ROBOTS_BLOCKS_GOOGLEBOT',
+      severity: 'CRITICAL',
+      category: 'CRAWLABILITY',
+      message: 'robots.txt blocks Googlebot from crawling this URL.',
+      evidence: `Disallowed path: ${pathWithSearch}`
+    });
+  }
+  const blockedAiBots: string[] = [];
+  if (!allowsGptBot) blockedAiBots.push('GPTBot');
+  if (!allowsPerplexityBot) blockedAiBots.push('PerplexityBot');
+  if (!allowsClaudeBot) blockedAiBots.push('ClaudeBot');
+  if (!allowsOaiSearchBot) blockedAiBots.push('OAI-SearchBot');
+  if (blockedAiBots.length > 0) {
+    issues.push({
+      code: 'ROBOTS_BLOCKS_AI_CRAWLERS',
+      severity: 'WARNING',
+      category: 'CRAWLABILITY',
+      message: `robots.txt blocks AI search crawler(s): ${blockedAiBots.join(', ')}.`,
+      evidence: `Disallowed path: ${pathWithSearch}`
+    });
+  }
+
+  const isIndexable = res.status >= 200 && res.status < 300 && !hasNoindex && allowsGooglebot;
+  const criticalCount = issues.filter((i) => i.severity === 'CRITICAL').length;
+  const warningCount = issues.filter((i) => i.severity === 'WARNING').length;
+  const readinessScore = calculateReadinessScore(issues);
+
+  return {
+    url: targetUrl,
+    finalUrl,
+    httpStatus: res.status,
+    redirectHops: res.redirectHops,
+    responseTimeMs: res.responseTimeMs,
+    contentType: res.contentType,
+    ogTitle,
+    ogDescription,
+    ogImage,
+    ogImageIsHttps,
+    ogImageStatus,
+    ogImageContentType,
+    ogImageBytes,
+    ogImageOversizedForWhatsApp,
+    whatsappPreviewReady,
+    jsonLdBlockCount,
+    jsonLdInvalidCount,
+    jsonLdTypes,
+    hasProductJsonLd: productInfo.hasProductJsonLd,
+    productName: productInfo.productName,
+    productPrice: productInfo.productPrice,
+    productCurrency: productInfo.productCurrency,
+    productAvailability: productInfo.productAvailability,
+    missingProductSchemaFields: productInfo.missingProductSchemaFields,
+    title,
+    titleLength,
+    metaDescription,
+    metaDescriptionLength,
+    canonicalUrl,
+    canonicalMatchesFinal,
+    metaRobots,
+    isIndexable,
+    robotsTxtStatus: robots.status,
+    inSitemap,
+    allowsGooglebot,
+    allowsGptBot,
+    allowsPerplexityBot,
+    allowsClaudeBot,
+    allowsOaiSearchBot,
+    readinessScore,
+    criticalCount,
+    warningCount,
+    issues,
+    issuesSummary: issues.map((i) => `${i.severity}:${i.code}`).join('; ')
+  };
+}

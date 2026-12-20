@@ -1,0 +1,17 @@
+{
+  "actorSpecification": 1,
+  "name": "storefront-readiness-auditor",
+  "title": "Bulk Storefront Readiness Auditor",
+  "description": "Fast, browserless bulk auditor for Shopify, WooCommerce, and D2C storefronts. Checks Open Graph/WhatsApp previews (including >300 KB image flags), Product JSON-LD schema, canonical SEO, and AI crawler robots.txt permissions (GPTBot, PerplexityBot, ClaudeBot, OAI-SearchBot).",
+  "version": "1.0",
+  "meta": {
+    "templateId": "ts-empty"
+  },
+  "minMemoryMbytes": 256,
+  "maxMemoryMbytes": 1024,
+  "input": "./input_schema.json",
+  "dockerfile": "../Dockerfile",
+  "storages": {
+    "dataset": "./dataset_schema.json"
+  }
+}

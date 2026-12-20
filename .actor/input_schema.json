@@ -1,0 +1,59 @@
+{
+  "title": "Bulk Storefront Readiness Auditor Input",
+  "description": "Provide one or more URL sources (XML sitemap URL, direct URLs list, and/or public CSV URL with a 'url' column). Zero headless browsers or proxies are used.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "sitemapUrl": {
+      "title": "XML Sitemap URL",
+      "type": "string",
+      "description": "Public HTTPS/HTTP XML sitemap URL (supports both <sitemapindex> and <urlset>). Extracts up to maxUrls.",
+      "editor": "textfield",
+      "example": "https://example.com/sitemap.xml"
+    },
+    "urls": {
+      "title": "URLs to Audit",
+      "type": "array",
+      "description": "Direct list of product or landing page URLs (accepts strings or { url } Request List objects).",
+      "editor": "requestListSources",
+      "prefill": [
+        { "url": "https://example.com" }
+      ]
+    },
+    "csvUrl": {
+      "title": "Public CSV URL",
+      "type": "string",
+      "description": "Public CSV URL containing a 'url' column listing product or landing pages to audit.",
+      "editor": "textfield",
+      "example": "https://example.com/urls.csv"
+    },
+    "maxUrls": {
+      "title": "Max URLs",
+      "type": "integer",
+      "description": "Maximum number of unique URLs to audit in this run (1–5000).",
+      "default": 100,
+      "minimum": 1,
+      "maximum": 5000
+    },
+    "checkOgImageSize": {
+      "title": "Check OG Image Status & Size (>300 KB WhatsApp Limit)",
+      "type": "boolean",
+      "description": "Probe each og:image URL via HEAD (with bounded Range/stream fallback) to verify HTTP 200, image content-type, and flag images larger than 307,200 bytes (300 KB).",
+      "default": true
+    },
+    "concurrency": {
+      "title": "Concurrency",
+      "type": "integer",
+      "description": "Number of URLs audited concurrently (1–15). Keep low (3–5) to avoid rate limits on smaller storefronts.",
+      "default": 5,
+      "minimum": 1,
+      "maximum": 15
+    },
+    "userAgent": {
+      "title": "Custom User-Agent (Optional)",
+      "type": "string",
+      "description": "Optional HTTP User-Agent header sent when fetching storefront pages and robots.txt.",
+      "editor": "textfield"
+    }
+  }
+}

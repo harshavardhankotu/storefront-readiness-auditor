@@ -1,0 +1,184 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "url": { "label": "URL", "format": "link" },
+    "finalUrl": { "label": "Final URL", "format": "link" },
+    "httpStatus": { "label": "HTTP", "format": "number" },
+    "redirectHops": { "label": "Redirects", "format": "number" },
+    "responseTimeMs": { "label": "Time (ms)", "format": "number" },
+    "readinessScore": { "label": "Score", "format": "number" },
+    "criticalCount": { "label": "Critical", "format": "number" },
+    "warningCount": { "label": "Warnings", "format": "number" },
+    "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
+    "ogTitle": { "label": "og:title", "format": "text" },
+    "ogImage": { "label": "og:image", "format": "link" },
+    "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
+    "ogImageStatus": { "label": "OG Img HTTP", "format": "number" },
+    "ogImageContentType": { "label": "Img MIME", "format": "text" },
+    "ogImageBytes": { "label": "OG Img Bytes", "format": "number" },
+    "ogImageOversizedForWhatsApp": { "label": "OG Img >300KB", "format": "boolean" },
+    "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
+    "jsonLdBlockCount": { "label": "JSON-LD Blocks", "format": "number" },
+    "jsonLdInvalidCount": { "label": "Invalid JSON-LD", "format": "number" },
+    "productName": { "label": "Product Name", "format": "text" },
+    "productPrice": { "label": "Price", "format": "text" },
+    "productCurrency": { "label": "Currency", "format": "text" },
+    "productAvailability": { "label": "Availability", "format": "text" },
+    "missingProductSchemaFields": { "label": "Missing Schema Fields", "format": "text" },
+    "title": { "label": "Title", "format": "text" },
+    "titleLength": { "label": "Title Len", "format": "number" },
+    "metaDescriptionLength": { "label": "Meta Desc Len", "format": "number" },
+    "canonicalUrl": { "label": "Canonical URL", "format": "link" },
+    "canonicalMatchesFinal": { "label": "Canonical Match", "format": "boolean" },
+    "isIndexable": { "label": "Indexable", "format": "boolean" },
+    "robotsTxtStatus": { "label": "robots.txt HTTP", "format": "number" },
+    "inSitemap": { "label": "In Sitemap", "format": "boolean" },
+    "allowsGooglebot": { "label": "Googlebot", "format": "boolean" },
+    "allowsGptBot": { "label": "GPTBot", "format": "boolean" },
+    "allowsPerplexityBot": { "label": "PerplexityBot", "format": "boolean" },
+    "allowsClaudeBot": { "label": "ClaudeBot", "format": "boolean" },
+    "allowsOaiSearchBot": { "label": "OAI-SearchBot", "format": "boolean" },
+    "issuesSummary": { "label": "Issues Summary", "format": "text" }
+  },
+  "views": {
+    "overview": {
+      "title": "Overview",
+      "description": "High-level storefront readiness score, HTTP status, WhatsApp readiness, Product JSON-LD, and issue counts.",
+      "transformation": {
+        "fields": [
+          "url",
+          "httpStatus",
+          "readinessScore",
+          "criticalCount",
+          "warningCount",
+          "whatsappPreviewReady",
+          "hasProductJsonLd",
+          "isIndexable",
+          "responseTimeMs",
+          "issuesSummary"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "url": { "label": "URL", "format": "link" },
+          "httpStatus": { "label": "HTTP", "format": "number" },
+          "readinessScore": { "label": "Score", "format": "number" },
+          "criticalCount": { "label": "Critical", "format": "number" },
+          "warningCount": { "label": "Warnings", "format": "number" },
+          "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
+          "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
+          "isIndexable": { "label": "Indexable", "format": "boolean" },
+          "responseTimeMs": { "label": "Time (ms)", "format": "number" },
+          "issuesSummary": { "label": "Issues", "format": "text" }
+        }
+      }
+    },
+    "og_whatsapp": {
+      "title": "OG / WhatsApp Issues",
+      "description": "Open Graph tags, image HTTPS/status/content-type checks, and WhatsApp >300 KB image flags.",
+      "transformation": {
+        "fields": [
+          "url",
+          "whatsappPreviewReady",
+          "ogTitle",
+          "ogImage",
+          "ogImageIsHttps",
+          "ogImageStatus",
+          "ogImageContentType",
+          "ogImageBytes",
+          "ogImageOversizedForWhatsApp",
+          "issuesSummary"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "url": { "label": "URL", "format": "link" },
+          "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
+          "ogTitle": { "label": "og:title", "format": "text" },
+          "ogImage": { "label": "og:image", "format": "link" },
+          "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
+          "ogImageStatus": { "label": "Img HTTP", "format": "number" },
+          "ogImageContentType": { "label": "Img MIME", "format": "text" },
+          "ogImageBytes": { "label": "Bytes", "format": "number" },
+          "ogImageOversizedForWhatsApp": { "label": ">300 KB", "format": "boolean" },
+          "issuesSummary": { "label": "Issues", "format": "text" }
+        }
+      }
+    },
+    "schema_seo": {
+      "title": "Schema / SEO",
+      "description": "Product JSON-LD completeness, title/meta description lengths, canonical URL alignment, and indexability.",
+      "transformation": {
+        "fields": [
+          "url",
+          "hasProductJsonLd",
+          "jsonLdBlockCount",
+          "jsonLdInvalidCount",
+          "productName",
+          "productPrice",
+          "productCurrency",
+          "productAvailability",
+          "missingProductSchemaFields",
+          "title",
+          "titleLength",
+          "metaDescriptionLength",
+          "canonicalUrl",
+          "canonicalMatchesFinal",
+          "isIndexable"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "url": { "label": "URL", "format": "link" },
+          "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
+          "jsonLdBlockCount": { "label": "Blocks", "format": "number" },
+          "jsonLdInvalidCount": { "label": "Invalid", "format": "number" },
+          "productName": { "label": "Product", "format": "text" },
+          "productPrice": { "label": "Price", "format": "text" },
+          "productCurrency": { "label": "Currency", "format": "text" },
+          "productAvailability": { "label": "Stock", "format": "text" },
+          "titleLength": { "label": "Title Len", "format": "number" },
+          "metaDescriptionLength": { "label": "Meta Desc Len", "format": "number" },
+          "canonicalMatchesFinal": { "label": "Canonical OK", "format": "boolean" },
+          "isIndexable": { "label": "Indexable", "format": "boolean" }
+        }
+      }
+    },
+    "ai_crawlers": {
+      "title": "AI Crawlers",
+      "description": "Domain-level robots.txt crawl permissions for Googlebot, GPTBot, PerplexityBot, ClaudeBot, and OAI-SearchBot.",
+      "transformation": {
+        "fields": [
+          "url",
+          "robotsTxtStatus",
+          "inSitemap",
+          "allowsGooglebot",
+          "allowsGptBot",
+          "allowsPerplexityBot",
+          "allowsClaudeBot",
+          "allowsOaiSearchBot",
+          "isIndexable",
+          "issuesSummary"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "url": { "label": "URL", "format": "link" },
+          "robotsTxtStatus": { "label": "robots HTTP", "format": "number" },
+          "inSitemap": { "label": "In Sitemap", "format": "boolean" },
+          "allowsGooglebot": { "label": "Googlebot", "format": "boolean" },
+          "allowsGptBot": { "label": "GPTBot", "format": "boolean" },
+          "allowsPerplexityBot": { "label": "PerplexityBot", "format": "boolean" },
+          "allowsClaudeBot": { "label": "ClaudeBot", "format": "boolean" },
+          "allowsOaiSearchBot": { "label": "OAI-SearchBot", "format": "boolean" },
+          "isIndexable": { "label": "Indexable", "format": "boolean" },
+          "issuesSummary": { "label": "Issues", "format": "text" }
+        }
+      }
+    }
+  }
+}

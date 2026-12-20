@@ -1,0 +1,344 @@
+import { describe, expect, it, vi } from 'vitest';
+import { auditStorefrontUrl } from '../src/auditor.js';
+import { SafeHttpClient } from '../src/http-client.js';
+import { buildChargeIdempotencyKey, normalizeActorInput, runAuditPipeline } from '../src/main.js';
+import { isBotAllowedByRobots, parseRobotsTxt, RobotsCache } from '../src/robots-cache.js';
+import { isIpBlocked, validateUrlStructure } from '../src/ssrf.js';
+import { WHATSAPP_MAX_OG_IMAGE_BYTES, type StorefrontAuditRecord } from '../src/types.js';
+import { extractSitemapEntries, extractUrlsFromCsv, loadTargetUrls } from '../src/url-sources.js';
+
+describe('Bulk Storefront Readiness Auditor', () => {
+  it('blocks SSRF targets: localhost, loopback, RFC1918, metadata, IPv6, obfuscated IPs, credentials, non-http schemes, and redirect hops', async () => {
+    const blockedUrls = [
+      'http://localhost/admin',
+      'https://sub.localhost/test',
+      'http://127.0.0.1/',
+      'http://10.0.0.12/',
+      'http://172.16.0.5/',
+      'http://192.168.1.1/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::1]/',
+      'http://[::ffff:127.0.0.1]/',
+      'http://0x7f000001/',
+      'http://2130706433/',
+      'file:///etc/passwd',
+      'ftp://example.com/file',
+      'https://user:pass@example.com/',
+      'https://example.com:8443/product',
+      'http://metadata.google.internal/computeMetadata/v1/'
+    ];
+
+    for (const u of blockedUrls) {
+      expect(() => validateUrlStructure(u), `Expected blocked URL: ${u}`).toThrow();
+    }
+
+    expect(isIpBlocked('127.0.0.1').blocked).toBe(true);
+    expect(isIpBlocked('10.20.30.40').blocked).toBe(true);
+    expect(isIpBlocked('172.20.0.1').blocked).toBe(true);
+    expect(isIpBlocked('192.168.0.1').blocked).toBe(true);
+    expect(isIpBlocked('169.254.169.254').blocked).toBe(true);
+    expect(isIpBlocked('::1').blocked).toBe(true);
+    expect(isIpBlocked('::ffff:127.0.0.1').blocked).toBe(true);
+    expect(isIpBlocked('93.184.216.34').blocked).toBe(false);
+
+    // Redirect hop to loopback must be rejected
+    const mockFetch = vi.fn(async () =>
+      new Response('', {
+        status: 302,
+        headers: { location: 'http://127.0.0.1/internal' }
+      })
+    );
+    const client = new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true });
+    await expect(client.fetch('https://example.com/start')).rejects.toThrow(/BLOCKED|SSRF/i);
+  });
+
+  it('extracts URLs from sitemap index, urlset, and quoted CSV files', async () => {
+    const indexXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <sitemap><loc>https://shop.example/sitemap-products.xml</loc></sitemap>
+      </sitemapindex>`;
+    const urlsetXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <url><loc>https://shop.example/products/a#frag</loc></url>
+        <url><loc>https://shop.example/products/b</loc></url>
+        <url><loc>http://127.0.0.1/should-skip</loc></url>
+      </urlset>`;
+    const csvText = `Name,URL,Category\n"Widget, Pro","https://shop.example/products/c",Tech\n"Item D","https://shop.example/products/b",Dup\n`;
+
+    expect(extractSitemapEntries(indexXml)).toEqual({
+      kind: 'sitemapindex',
+      locs: ['https://shop.example/sitemap-products.xml']
+    });
+    expect(extractUrlsFromCsv(csvText)).toEqual([
+      'https://shop.example/products/c',
+      'https://shop.example/products/b'
+    ]);
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u === 'https://shop.example/sitemap.xml') {
+        return new Response(indexXml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (u === 'https://shop.example/sitemap-products.xml') {
+        return new Response(urlsetXml, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      if (u === 'https://shop.example/urls.csv') {
+        return new Response(csvText, { status: 200, headers: { 'content-type': 'text/csv' } });
+      }
+      return new Response('Not found', { status: 404 });
+    });
+
+    const client = new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true });
+    const loaded = await loadTargetUrls(
+      normalizeActorInput({
+        sitemapUrl: 'https://shop.example/sitemap.xml',
+        csvUrl: 'https://shop.example/urls.csv',
+        maxUrls: 10
+      }),
+      client
+    );
+
+    expect(loaded.urls).toEqual([
+      'https://shop.example/products/a',
+      'https://shop.example/products/b',
+      'https://shop.example/products/c'
+    ]);
+    expect(loaded.sitemapUrls.has('https://shop.example/products/a')).toBe(true);
+    expect(loaded.skippedInvalidUrls).toBe(1);
+  });
+
+  it('detects broken and oversized (>300 KB) og:image assets via HEAD and Range fallback', async () => {
+    const htmlOversized = `<!doctype html><html><head>
+      <title>Oversized Product Image Test Page</title>
+      <meta name="description" content="A complete meta description well within the fifty to one sixty five character target range." />
+      <link rel="canonical" href="https://store.example/heavy" />
+      <meta property="og:title" content="Heavy Product" />
+      <meta property="og:description" content="Heavy preview image test." />
+      <meta property="og:image" content="https://cdn.example/heavy.jpg" />
+      <script type="application/ld+json">{"@type":"Product","name":"Heavy Product","image":"https://cdn.example/heavy.jpg","offers":{"price":"999","priceCurrency":"INR","availability":"https://schema.org/InStock"}}</script>
+    </head><body>ok</body></html>`;
+
+    const htmlBroken = htmlOversized
+      .replace('https://store.example/heavy', 'https://store.example/broken')
+      .replace(/https:\/\/cdn\.example\/heavy\.jpg/g, 'https://cdn.example/missing.jpg');
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (u === 'https://store.example/heavy') {
+        return new Response(htmlOversized, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (u === 'https://store.example/broken') {
+        return new Response(htmlBroken, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      }
+      if (u === 'https://cdn.example/heavy.jpg') {
+        if (method === 'HEAD') {
+          return new Response('', { status: 405, headers: { 'content-type': 'image/jpeg' } });
+        }
+        return new Response(new Uint8Array([0xff]), {
+          status: 206,
+          headers: {
+            'content-type': 'image/jpeg',
+            'content-range': `bytes 0-0/${WHATSAPP_MAX_OG_IMAGE_BYTES + 4096}`
+          }
+        });
+      }
+      if (u === 'https://cdn.example/missing.jpg') {
+        return new Response('', { status: 404, headers: { 'content-type': 'text/html' } });
+      }
+      if (u === 'https://store.example/robots.txt') {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const client = new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true });
+    const robotsCache = new RobotsCache();
+
+    const heavyRec = await auditStorefrontUrl('https://store.example/heavy', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(heavyRec.ogImageStatus).toBe(200);
+    expect(heavyRec.ogImageBytes).toBe(WHATSAPP_MAX_OG_IMAGE_BYTES + 4096);
+    expect(heavyRec.ogImageOversizedForWhatsApp).toBe(true);
+    expect(heavyRec.whatsappPreviewReady).toBe(false);
+    expect(heavyRec.issues.some((i) => i.code === 'OG_IMAGE_OVERSIZED_WHATSAPP')).toBe(true);
+
+    const brokenRec = await auditStorefrontUrl('https://store.example/broken', {
+      client,
+      robotsCache,
+      checkOgImageSize: true
+    });
+    expect(brokenRec.ogImageStatus).toBe(404);
+    expect(brokenRec.whatsappPreviewReady).toBe(false);
+    expect(brokenRec.issues.some((i) => i.code === 'OG_IMAGE_BROKEN')).toBe(true);
+  });
+
+  it('parses valid @graph Product JSON-LD, flags incomplete fields, and flags invalid JSON-LD syntax', async () => {
+    const html = `<!doctype html><html><head>
+      <title>Mixed JSON-LD Storefront Product Page</title>
+      <meta name="description" content="Testing valid Product schema inside @graph alongside broken JSON-LD script block." />
+      <link rel="canonical" href="https://shop.example/p/1" />
+      <meta property="og:title" content="Mixed Schema Product" />
+      <meta property="og:description" content="Valid OG tags." />
+      <meta property="og:image" content="https://cdn.example/ok.png" />
+      <script type="application/ld+json">
+        {"@context":"https://schema.org","@graph":[{"@type":"Organization","name":"Shop"},{"@type":"Product","name":"Wireless Earbuds","offers":{"price":"1499","priceCurrency":"INR"}}]}
+      </script>
+      <script type="application/ld+json">{ bad json }</script>
+    </head><body>ok</body></html>`;
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u === 'https://shop.example/p/1') {
+        return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (u === 'https://cdn.example/ok.png') {
+        return new Response('', {
+          status: 200,
+          headers: { 'content-type': 'image/png', 'content-length': '85000' }
+        });
+      }
+      if (u === 'https://shop.example/robots.txt') {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+
+    const rec = await auditStorefrontUrl('https://shop.example/p/1', {
+      client: new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true }),
+      robotsCache: new RobotsCache(),
+      checkOgImageSize: true
+    });
+
+    expect(rec.jsonLdBlockCount).toBe(2);
+    expect(rec.jsonLdInvalidCount).toBe(1);
+    expect(rec.jsonLdTypes).toContain('Product');
+    expect(rec.jsonLdTypes).toContain('Organization');
+    expect(rec.hasProductJsonLd).toBe(true);
+    expect(rec.productName).toBe('Wireless Earbuds');
+    expect(rec.productPrice).toBe('1499');
+    expect(rec.productCurrency).toBe('INR');
+    expect(rec.missingProductSchemaFields).toEqual(['image', 'offers.availability']);
+    expect(rec.issues.some((i) => i.code === 'JSON_LD_INVALID_SYNTAX')).toBe(true);
+    expect(rec.issues.some((i) => i.code === 'PRODUCT_SCHEMA_INCOMPLETE')).toBe(true);
+    expect(rec.whatsappPreviewReady).toBe(true);
+  });
+
+  it('evaluates robots.txt directives for Googlebot and AI search crawlers with origin caching', async () => {
+    const robotsTxt = `
+      User-agent: *
+      Disallow: /checkout
+      Allow: /products
+
+      User-agent: GPTBot
+      Disallow: /
+
+      User-agent: PerplexityBot
+      Disallow: /private/
+      Allow: /private/public-guide
+
+      User-agent: ClaudeBot
+      Disallow: /
+
+      User-agent: OAI-SearchBot
+      Allow: /
+    `;
+
+    const parsed = parseRobotsTxt(robotsTxt);
+    expect(isBotAllowedByRobots(parsed, 'Googlebot', '/products/item-1')).toBe(true);
+    expect(isBotAllowedByRobots(parsed, 'Googlebot', '/checkout/step1')).toBe(false);
+    expect(isBotAllowedByRobots(parsed, 'GPTBot', '/products/item-1')).toBe(false);
+    expect(isBotAllowedByRobots(parsed, 'ClaudeBot', '/products/item-1')).toBe(false);
+    expect(isBotAllowedByRobots(parsed, 'OAI-SearchBot', '/products/item-1')).toBe(true);
+    expect(isBotAllowedByRobots(parsed, 'PerplexityBot', '/private/secret')).toBe(false);
+    expect(isBotAllowedByRobots(parsed, 'PerplexityBot', '/private/public-guide')).toBe(true);
+
+    let robotsFetchCount = 0;
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.endsWith('/robots.txt')) {
+        robotsFetchCount += 1;
+        return new Response(robotsTxt, { status: 200, headers: { 'content-type': 'text/plain' } });
+      }
+      return new Response('<html><head><title>Valid Page Title Here</title></head></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      });
+    });
+
+    const client = new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true });
+    const robotsCache = new RobotsCache();
+    await Promise.all([
+      auditStorefrontUrl('https://cache.example/products/1', { client, robotsCache, checkOgImageSize: false }),
+      auditStorefrontUrl('https://cache.example/products/2', { client, robotsCache, checkOgImageSize: false }),
+      auditStorefrontUrl('https://cache.example/products/3', { client, robotsCache, checkOgImageSize: false })
+    ]);
+    expect(robotsFetchCount).toBe(1);
+  });
+
+  it('exits gracefully when PPE eventChargeLimitReached is returned and uses deterministic idempotency keys', async () => {
+    expect(buildChargeIdempotencyKey('https://example.com/a')).toBe(
+      buildChargeIdempotencyKey('https://example.com/a')
+    );
+    expect(buildChargeIdempotencyKey('https://example.com/a')).not.toBe(
+      buildChargeIdempotencyKey('https://example.com/b')
+    );
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.endsWith('/robots.txt')) {
+        return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      }
+      return new Response(
+        '<html><head><title>Valid Storefront Product Page</title></head><body>hi</body></html>',
+        { status: 200, headers: { 'content-type': 'text/html' } }
+      );
+    });
+
+    const pushed: StorefrontAuditRecord[] = [];
+    const chargeKeys: string[] = [];
+    let savedSummary: any = null;
+
+    const summary = await runAuditPipeline(
+      normalizeActorInput({
+        urls: [
+          'https://ppe.example/1',
+          'https://ppe.example/2',
+          'https://ppe.example/3',
+          'https://ppe.example/4'
+        ],
+        concurrency: 1,
+        checkOgImageSize: false
+      }),
+      {
+        client: new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true }),
+        robotsCache: new RobotsCache(),
+        pushData: async (rec) => {
+          pushed.push(rec);
+        },
+        chargePageAudited: async (key) => {
+          chargeKeys.push(key);
+          // Hit spending limit after the 2nd URL
+          return {
+            eventChargeLimitReached: chargeKeys.length >= 2,
+            chargedCount: 1
+          };
+        },
+        setSummary: async (s) => {
+          savedSummary = s;
+        }
+      }
+    );
+
+    expect(pushed.length).toBe(2);
+    expect(chargeKeys.length).toBe(2);
+    expect(summary.stoppedByChargeLimit).toBe(true);
+    expect(summary.totalUrlsQueued).toBe(4);
+    expect(summary.totalUrlsAudited).toBe(2);
+    expect(summary.totalChargedEvents).toBe(2);
+    expect(savedSummary?.stoppedByChargeLimit).toBe(true);
+  });
+});

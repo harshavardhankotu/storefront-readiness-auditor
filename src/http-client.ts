@@ -47,6 +47,7 @@ export interface OgImageProbeResult {
 
 export interface SafeHttpClientOptions {
   fetchImpl?: typeof fetch;
+  resolverFn?: (rawUrl: string) => Promise<ResolvedSafeUrl>;
   skipDns?: boolean;
   defaultTimeoutMs?: number;
   defaultUserAgent?: string;
@@ -295,18 +296,27 @@ async function countAndSampleStreamBytesCapped(
 
 export class SafeHttpClient {
   private readonly customFetchImpl?: typeof fetch;
+  private readonly resolverFn?: (rawUrl: string) => Promise<ResolvedSafeUrl>;
   private readonly skipDns: boolean;
   private readonly defaultTimeoutMs: number;
   private readonly defaultUserAgent: string;
 
   constructor(options: SafeHttpClientOptions = {}) {
     this.customFetchImpl = options.fetchImpl;
+    this.resolverFn = options.resolverFn;
     this.skipDns = Boolean(options.skipDns);
     this.defaultTimeoutMs = Math.min(
       MAX_REQUEST_TIMEOUT_MS,
       Math.max(1000, options.defaultTimeoutMs ?? 8000)
     );
     this.defaultUserAgent = options.defaultUserAgent?.trim() || DEFAULT_USER_AGENT;
+  }
+
+  private async resolveTarget(rawUrl: string): Promise<ResolvedSafeUrl> {
+    if (this.resolverFn) {
+      return await this.resolverFn(rawUrl);
+    }
+    return await validateAndResolveUrl(rawUrl, { skipDns: this.skipDns });
   }
 
   /**
@@ -395,7 +405,7 @@ export class SafeHttpClient {
     let redirectHops = 0;
 
     while (true) {
-      const resolved = await validateAndResolveUrl(currentUrl, { skipDns: this.skipDns });
+      const resolved = await this.resolveTarget(currentUrl);
       const requestUrl = resolved.url.toString();
 
       let activeHandle: {
@@ -541,7 +551,7 @@ export class SafeHttpClient {
       }
 
       const headLength = parseContentLength(headRes.headers.get('content-length'));
-      const resolved = await validateAndResolveUrl(headRes.finalUrl, { skipDns: this.skipDns });
+      const resolved = await this.resolveTarget(headRes.finalUrl);
       const handle = await this.startRequestPinned(
         resolved,
         {
@@ -563,7 +573,7 @@ export class SafeHttpClient {
         if (rangeRes.status === 206 || rangeRes.status === 200) {
           const { bytes: readLen, exceededCap, sample } = await countAndSampleStreamBytesCapped(
             rangeRes,
-            WHATSAPP_MAX_OG_IMAGE_BYTES,
+            WHATSAPP_MAX_OG_IMAGE_BYTES - 1,
             handle.signal
           );
           const dims = parseImageDimensions(sample);
@@ -579,8 +589,9 @@ export class SafeHttpClient {
             bytes: effectiveBytes,
             width: dims?.width ?? null,
             height: dims?.height ?? null,
+            // Strict < 600 KB requirement: exactly 614,400 bytes fails as oversized
             oversizedForWhatsApp:
-              exceededCap || (effectiveBytes !== null && effectiveBytes > WHATSAPP_MAX_OG_IMAGE_BYTES)
+              exceededCap || (effectiveBytes !== null && effectiveBytes >= WHATSAPP_MAX_OG_IMAGE_BYTES)
           };
         }
 
@@ -593,7 +604,7 @@ export class SafeHttpClient {
             bytes: headLength,
             width: null,
             height: null,
-            oversizedForWhatsApp: headLength > WHATSAPP_MAX_OG_IMAGE_BYTES
+            oversizedForWhatsApp: headLength >= WHATSAPP_MAX_OG_IMAGE_BYTES
           };
         }
 
@@ -603,7 +614,7 @@ export class SafeHttpClient {
           bytes: headLength,
           width: null,
           height: null,
-          oversizedForWhatsApp: headLength !== null && headLength > WHATSAPP_MAX_OG_IMAGE_BYTES
+          oversizedForWhatsApp: headLength !== null && headLength >= WHATSAPP_MAX_OG_IMAGE_BYTES
         };
       } finally {
         await handle.cleanup();

@@ -36,9 +36,9 @@
       "maximum": 5000
     },
     "checkOgImageSize": {
-      "title": "Check OG Image Status, Dimensions & Size (>600 KB WhatsApp Limit)",
+      "title": "Check OG Image Status, Dimensions & Size (<600 KB WhatsApp Limit)",
       "type": "boolean",
-      "description": "Probe each og:image URL via HEAD (with bounded Range/stream fallback) to verify HTTP 200, image content-type, dimensions (>=300px wide, aspect ratio <=4:1), and flag images larger than 614,400 bytes (600 KB).",
+      "description": "Probe each og:image URL via HEAD (with bounded Range/stream fallback) to verify HTTP 200, image content-type, dimensions (>=300px wide, aspect ratio <=4:1), and flag images at or above 614,400 bytes (must be strictly < 600 KB).",
       "default": true
     },
     "concurrency": {

@@ -6,8 +6,10 @@ import {
   OG_HEAD_MAX_BYTES,
   OG_IMAGE_MAX_ASPECT_RATIO,
   OG_IMAGE_MIN_WIDTH_PX,
+  type OgImageDimensionsStatus,
   type StorefrontAuditRecord,
-  WHATSAPP_MAX_OG_IMAGE_BYTES
+  WHATSAPP_MAX_OG_IMAGE_BYTES,
+  type WhatsappPreviewStatus
 } from './types.js';
 
 export interface AuditPageOptions {
@@ -185,6 +187,8 @@ function buildErrorRecord(
     ogDescription: '',
     ogUrl: '',
     ogImage: '',
+    ogImageRaw: '',
+    ogImageIsAbsoluteUrl: false,
     ogImageIsHttps: false,
     ogImageStatus: null,
     ogImageContentType: '',
@@ -192,8 +196,10 @@ function buildErrorRecord(
     ogImageWidth: null,
     ogImageHeight: null,
     ogImageDimensionsOk: null,
+    ogImageDimensionsStatus: 'UNKNOWN',
     ogTagsInHeadFirst300Kb: false,
     ogImageOversizedForWhatsApp: false,
+    whatsappPreviewStatus: 'UNKNOWN',
     whatsappPreviewReady: false,
     jsonLdBlockCount: 0,
     jsonLdInvalidCount: 0,
@@ -404,14 +410,15 @@ export async function auditStorefrontUrl(
     ''
   ).trim();
   const ogUrl = rawOgUrl ? resolveMaybeRelativeUrl(rawOgUrl, finalUrl) : '';
-  const rawOgImage = (
+  const ogImageRaw = (
     $('meta[property="og:image"]').attr('content') ??
     $('meta[property="og:image:secure_url"]').attr('content') ??
     $('meta[name="og:image"]').attr('content') ??
     ''
   ).trim();
-  const ogImage = rawOgImage ? resolveMaybeRelativeUrl(rawOgImage, finalUrl) : '';
-  const ogImageIsHttps = ogImage.toLowerCase().startsWith('https://');
+  const ogImageIsAbsoluteUrl = /^https?:\/\//i.test(ogImageRaw);
+  const ogImage = ogImageRaw ? resolveMaybeRelativeUrl(ogImageRaw, finalUrl) : '';
+  const ogImageIsHttps = /^https:\/\//i.test(ogImageRaw);
 
   const metaWidthRaw = Number(($('meta[property="og:image:width"]').attr('content') ?? '').trim());
   const metaHeightRaw = Number(($('meta[property="og:image:height"]').attr('content') ?? '').trim());
@@ -502,9 +509,12 @@ export async function auditStorefrontUrl(
   let ogImageWidth: number | null = metaWidth;
   let ogImageHeight: number | null = metaHeight;
   let ogImageDimensionsOk: boolean | null = null;
+  let ogImageDimensionsStatus: OgImageDimensionsStatus = 'UNKNOWN';
   let ogImageOversizedForWhatsApp = false;
 
-  if (!ogImage) {
+  if (!ogImageRaw) {
+    ogImageDimensionsStatus = 'FAILED';
+    ogImageDimensionsOk = false;
     issues.push({
       code: 'MISSING_OG_IMAGE',
       severity: 'CRITICAL',
@@ -513,13 +523,21 @@ export async function auditStorefrontUrl(
       evidence: 'No <meta property="og:image"> found.'
     });
   } else {
-    if (!ogImageIsHttps) {
+    if (!ogImageIsAbsoluteUrl) {
+      issues.push({
+        code: 'OG_IMAGE_NOT_ABSOLUTE_URL',
+        severity: 'WARNING',
+        category: 'OG_WHATSAPP',
+        message: 'og:image must be an absolute https:// URL; relative or protocol-relative URLs fail preview crawlers.',
+        evidence: ogImageRaw
+      });
+    } else if (!ogImageIsHttps) {
       issues.push({
         code: 'OG_IMAGE_NOT_HTTPS',
         severity: 'WARNING',
         category: 'OG_WHATSAPP',
         message: 'og:image URL does not use HTTPS.',
-        evidence: ogImage
+        evidence: ogImageRaw
       });
     }
 
@@ -532,7 +550,9 @@ export async function auditStorefrontUrl(
       ogImageBytes = probe.bytes;
       ogImageWidth = probe.width ?? metaWidth;
       ogImageHeight = probe.height ?? metaHeight;
-      ogImageOversizedForWhatsApp = probe.oversizedForWhatsApp;
+      ogImageOversizedForWhatsApp =
+        probe.oversizedForWhatsApp ||
+        (probe.bytes !== null && probe.bytes >= WHATSAPP_MAX_OG_IMAGE_BYTES);
 
       if (probe.status !== 200) {
         issues.push({
@@ -554,13 +574,13 @@ export async function auditStorefrontUrl(
         });
       }
 
-      if (probe.oversizedForWhatsApp) {
+      if (ogImageOversizedForWhatsApp) {
         issues.push({
-          code: 'OG_IMAGE_OVERSIZED_WHATSAPP',
+          code: 'OG_IMAGE_OVERSIZED_FOR_WHATSAPP',
           severity: 'WARNING',
           category: 'OG_WHATSAPP',
-          message: `og:image exceeds WhatsApp's 600 KB (${WHATSAPP_MAX_OG_IMAGE_BYTES} bytes) preview threshold.`,
-          evidence: `${probe.bytes ?? '>' + WHATSAPP_MAX_OG_IMAGE_BYTES} bytes at ${ogImage}`
+          message: `og:image must be strictly below 600 KB (${WHATSAPP_MAX_OG_IMAGE_BYTES} bytes) for WhatsApp previews.`,
+          evidence: `${probe.bytes ?? '>=' + WHATSAPP_MAX_OG_IMAGE_BYTES} bytes at ${ogImage}`
         });
       }
     }
@@ -571,6 +591,7 @@ export async function auditStorefrontUrl(
       const wideEnough = ogImageWidth >= OG_IMAGE_MIN_WIDTH_PX;
       const ratioOk = aspectRatio <= OG_IMAGE_MAX_ASPECT_RATIO;
       ogImageDimensionsOk = wideEnough && ratioOk;
+      ogImageDimensionsStatus = ogImageDimensionsOk ? 'VERIFIED_OK' : 'FAILED';
       if (!wideEnough) {
         issues.push({
           code: 'OG_IMAGE_TOO_NARROW',
@@ -589,6 +610,16 @@ export async function auditStorefrontUrl(
           evidence: `${ogImageWidth}x${ogImageHeight}px`
         });
       }
+    } else {
+      ogImageDimensionsOk = null;
+      ogImageDimensionsStatus = 'UNKNOWN';
+      issues.push({
+        code: 'OG_IMAGE_DIMENSIONS_UNKNOWN',
+        severity: 'WARNING',
+        category: 'OG_WHATSAPP',
+        message: 'Could not verify og:image dimensions (unsupported format or missing header/meta width and height).',
+        evidence: ogImageContentType ? `Content-Type: ${ogImageContentType}` : ogImageRaw
+      });
     }
   }
 
@@ -596,17 +627,24 @@ export async function auditStorefrontUrl(
     ? true
     : ogImageStatus === 200 &&
       (!ogImageContentType || ogImageContentType.startsWith('image/'));
-  const whatsappPreviewReady = Boolean(
-    ogTitle &&
-      ogDescription &&
-      ogUrl &&
-      ogImage &&
-      ogImageIsHttps &&
-      ogTagsInHeadFirst300Kb &&
-      ogImageReachableOk &&
-      !ogImageOversizedForWhatsApp &&
-      ogImageDimensionsOk !== false
+  const hasPreviewFailure = Boolean(
+    !ogTitle ||
+      !ogDescription ||
+      !ogUrl ||
+      !ogImageRaw ||
+      !ogImageIsAbsoluteUrl ||
+      !ogImageIsHttps ||
+      !ogTagsInHeadFirst300Kb ||
+      !ogImageReachableOk ||
+      ogImageOversizedForWhatsApp ||
+      ogImageDimensionsStatus === 'FAILED'
   );
+  const whatsappPreviewStatus: WhatsappPreviewStatus = hasPreviewFailure
+    ? 'NOT_READY'
+    : ogImageDimensionsStatus === 'VERIFIED_OK'
+      ? 'READY'
+      : 'UNKNOWN';
+  const whatsappPreviewReady = whatsappPreviewStatus === 'READY';
 
   // Structured Data (JSON-LD)
   const jsonLdScripts = $('script[type="application/ld+json"]')
@@ -711,6 +749,8 @@ export async function auditStorefrontUrl(
     ogDescription,
     ogUrl,
     ogImage,
+    ogImageRaw,
+    ogImageIsAbsoluteUrl,
     ogImageIsHttps,
     ogImageStatus,
     ogImageContentType,
@@ -718,8 +758,10 @@ export async function auditStorefrontUrl(
     ogImageWidth,
     ogImageHeight,
     ogImageDimensionsOk,
+    ogImageDimensionsStatus,
     ogTagsInHeadFirst300Kb,
     ogImageOversizedForWhatsApp,
+    whatsappPreviewStatus,
     whatsappPreviewReady,
     jsonLdBlockCount,
     jsonLdInvalidCount,

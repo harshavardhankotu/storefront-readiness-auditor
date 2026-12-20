@@ -1,6 +1,6 @@
 # Bulk Storefront Readiness Auditor
 
-Fast, lightweight, **browserless** Apify Actor for auditing Shopify, WooCommerce, and D2C storefront pages in bulk—checking **Open Graph / WhatsApp link previews** (`og:url`, `<head>` within first `300 KB`, `>= 300px` / `<= 4:1` dimensions, and the `> 600 KB` image flag), **Product JSON-LD structured data**, **canonical SEO**, and **AI-search crawler permissions** (`GPTBot`, `PerplexityBot`, `ClaudeBot`, `OAI-SearchBot`, `Googlebot`).
+Fast, lightweight, **browserless** Apify Actor for auditing Shopify, WooCommerce, and D2C storefront pages in bulk—checking **Open Graph / WhatsApp link previews** (absolute `https://` `og:image`, `og:url`, `<head>` within first `300 KB`, verified `>= 300px` / `<= 4:1` dimensions, and strictly `< 600 KB` image size), **Product JSON-LD structured data**, **canonical SEO**, and **AI-search crawler permissions** (`GPTBot`, `PerplexityBot`, `ClaudeBot`, `OAI-SearchBot`, `Googlebot`).
 
 Built with Node.js native `fetch` and `cheerio` (zero Playwright/Chromium, zero proxies, zero LLMs), targeting **256–512 MB RAM**.
 
@@ -19,7 +19,7 @@ Built with Node.js native `fetch` and `cheerio` (zero Playwright/Chromium, zero 
 Every audited URL produces one flat, CSV/JSON-ready dataset row across 4 Apify Console views (**Overview**, **OG / WhatsApp Issues**, **Schema / SEO**, **AI Crawlers**):
 
 - **Fetch & Redirects:** `url`, `finalUrl`, `httpStatus`, `redirectHops`, `responseTimeMs`, `contentType`.
-- **Open Graph & WhatsApp Preview:** `ogTitle`, `ogDescription`, `ogUrl`, `ogImage`, `ogImageIsHttps`, `ogImageStatus`, `ogImageContentType`, `ogImageBytes`, `ogImageWidth`, `ogImageHeight`, `ogImageDimensionsOk` (`>= 300px` wide, aspect ratio `<= 4:1`), `ogTagsInHeadFirst300Kb`, `ogImageOversizedForWhatsApp` (`> 614,400` bytes / 600 KB), `whatsappPreviewReady`.
+- **Open Graph & WhatsApp Preview:** `ogTitle`, `ogDescription`, `ogUrl`, `ogImage`, `ogImageRaw`, `ogImageIsAbsoluteUrl`, `ogImageIsHttps`, `ogImageStatus`, `ogImageContentType`, `ogImageBytes`, `ogImageWidth`, `ogImageHeight`, `ogImageDimensionsOk`, `ogImageDimensionsStatus` (`VERIFIED_OK` | `FAILED` | `UNKNOWN`), `ogTagsInHeadFirst300Kb`, `ogImageOversizedForWhatsApp` (`>= 614,400` bytes; images must be strictly `< 600 KB`), `whatsappPreviewStatus` (`READY` | `NOT_READY` | `UNKNOWN`), `whatsappPreviewReady` (`true` only when every check—including verified dimensions—passes).
 - **Structured Data (JSON-LD):** `jsonLdBlockCount`, `jsonLdInvalidCount`, `jsonLdTypes`, `hasProductJsonLd`, `productName`, `productPrice`, `productCurrency`, `productAvailability`, `missingProductSchemaFields` (`name`, `image`, `offers.price`, `offers.availability`).
 - **Core SEO & Canonical:** `title`, `titleLength`, `metaDescription`, `metaDescriptionLength`, `canonicalUrl`, `canonicalMatchesFinal`, `metaRobots`, `isIndexable`.
 - **Domain-Level Crawl & AI-Search Readiness (cached once per origin):** `robotsTxtStatus`, `inSitemap`, `allowsGooglebot`, `allowsGptBot`, `allowsPerplexityBot`, `allowsClaudeBot`, `allowsOaiSearchBot`.
@@ -73,6 +73,8 @@ Provide at least one URL source (`sitemapUrl`, `urls`, or `csvUrl`):
   "ogDescription": "Lightweight everyday essential.",
   "ogUrl": "https://example.com/products/sample-item",
   "ogImage": "https://example.com/images/sample.jpg",
+  "ogImageRaw": "https://example.com/images/sample.jpg",
+  "ogImageIsAbsoluteUrl": true,
   "ogImageIsHttps": true,
   "ogImageStatus": 200,
   "ogImageContentType": "image/jpeg",
@@ -80,8 +82,10 @@ Provide at least one URL source (`sitemapUrl`, `urls`, or `csvUrl`):
   "ogImageWidth": 1200,
   "ogImageHeight": 630,
   "ogImageDimensionsOk": true,
+  "ogImageDimensionsStatus": "VERIFIED_OK",
   "ogTagsInHeadFirst300Kb": true,
   "ogImageOversizedForWhatsApp": false,
+  "whatsappPreviewStatus": "READY",
   "whatsappPreviewReady": true,
   "jsonLdBlockCount": 1,
   "jsonLdInvalidCount": 0,

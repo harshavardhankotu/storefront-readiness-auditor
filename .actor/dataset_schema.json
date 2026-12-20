@@ -13,6 +13,8 @@
     "ogTitle": { "label": "og:title", "format": "text" },
     "ogUrl": { "label": "og:url", "format": "link" },
     "ogImage": { "label": "og:image", "format": "link" },
+    "ogImageRaw": { "label": "Raw og:image", "format": "text" },
+    "ogImageIsAbsoluteUrl": { "label": "Absolute URL", "format": "boolean" },
     "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
     "ogImageStatus": { "label": "OG Img HTTP", "format": "number" },
     "ogImageContentType": { "label": "Img MIME", "format": "text" },
@@ -20,8 +22,10 @@
     "ogImageWidth": { "label": "OG Img Width", "format": "number" },
     "ogImageHeight": { "label": "OG Img Height", "format": "number" },
     "ogImageDimensionsOk": { "label": "Dimensions OK", "format": "boolean" },
+    "ogImageDimensionsStatus": { "label": "Dimensions Status", "format": "text" },
     "ogTagsInHeadFirst300Kb": { "label": "OG in <head> <=300KB", "format": "boolean" },
-    "ogImageOversizedForWhatsApp": { "label": "OG Img >600KB", "format": "boolean" },
+    "ogImageOversizedForWhatsApp": { "label": "OG Img >=600KB", "format": "boolean" },
+    "whatsappPreviewStatus": { "label": "WhatsApp Status", "format": "text" },
     "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
     "jsonLdBlockCount": { "label": "JSON-LD Blocks", "format": "number" },
     "jsonLdInvalidCount": { "label": "Invalid JSON-LD", "format": "number" },
@@ -81,20 +85,23 @@
     },
     "og_whatsapp": {
       "title": "OG / WhatsApp Issues",
-      "description": "Open Graph tags (including og:url and <head> <=300 KB check), image HTTPS/status/dimensions (>=300px, <=4:1), and WhatsApp >600 KB image flags.",
+      "description": "Open Graph tags (including absolute og:image, og:url, and <head> <=300 KB check), image HTTPS/status/dimensions (>=300px, <=4:1, 3-state status), and strict <600 KB WhatsApp image checks.",
       "transformation": {
         "fields": [
           "url",
           "whatsappPreviewReady",
+          "whatsappPreviewStatus",
           "ogTitle",
           "ogUrl",
-          "ogImage",
+          "ogImageRaw",
+          "ogImageIsAbsoluteUrl",
           "ogImageIsHttps",
           "ogTagsInHeadFirst300Kb",
           "ogImageStatus",
           "ogImageBytes",
           "ogImageWidth",
           "ogImageHeight",
+          "ogImageDimensionsStatus",
           "ogImageOversizedForWhatsApp",
           "issuesSummary"
         ]
@@ -104,16 +111,19 @@
         "properties": {
           "url": { "label": "URL", "format": "link" },
           "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
+          "whatsappPreviewStatus": { "label": "Status", "format": "text" },
           "ogTitle": { "label": "og:title", "format": "text" },
           "ogUrl": { "label": "og:url", "format": "link" },
-          "ogImage": { "label": "og:image", "format": "link" },
+          "ogImageRaw": { "label": "Raw og:image", "format": "text" },
+          "ogImageIsAbsoluteUrl": { "label": "Absolute", "format": "boolean" },
           "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
           "ogTagsInHeadFirst300Kb": { "label": "Head <=300KB", "format": "boolean" },
           "ogImageStatus": { "label": "Img HTTP", "format": "number" },
           "ogImageBytes": { "label": "Bytes", "format": "number" },
           "ogImageWidth": { "label": "Width", "format": "number" },
           "ogImageHeight": { "label": "Height", "format": "number" },
-          "ogImageOversizedForWhatsApp": { "label": ">600 KB", "format": "boolean" },
+          "ogImageDimensionsStatus": { "label": "Dims Status", "format": "text" },
+          "ogImageOversizedForWhatsApp": { "label": ">=600 KB", "format": "boolean" },
           "issuesSummary": { "label": "Issues", "format": "text" }
         }
       }

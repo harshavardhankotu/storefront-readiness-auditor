@@ -35,6 +35,9 @@ export interface NormalizedActorInput {
   userAgent: string;
 }
 
+export type OgImageDimensionsStatus = 'VERIFIED_OK' | 'FAILED' | 'UNKNOWN';
+export type WhatsappPreviewStatus = 'READY' | 'NOT_READY' | 'UNKNOWN';
+
 export interface StorefrontAuditRecord {
   // Fetch & Redirects
   url: string;
@@ -49,6 +52,8 @@ export interface StorefrontAuditRecord {
   ogDescription: string;
   ogUrl: string;
   ogImage: string;
+  ogImageRaw: string;
+  ogImageIsAbsoluteUrl: boolean;
   ogImageIsHttps: boolean;
   ogImageStatus: number | null;
   ogImageContentType: string;
@@ -56,8 +61,10 @@ export interface StorefrontAuditRecord {
   ogImageWidth: number | null;
   ogImageHeight: number | null;
   ogImageDimensionsOk: boolean | null;
+  ogImageDimensionsStatus: OgImageDimensionsStatus;
   ogTagsInHeadFirst300Kb: boolean;
   ogImageOversizedForWhatsApp: boolean;
+  whatsappPreviewStatus: WhatsappPreviewStatus;
   whatsappPreviewReady: boolean;
 
   // Product & Page Structured Data (JSON-LD)
@@ -117,7 +124,7 @@ export interface RunSummary {
   topIssueCodes: Array<{ code: string; count: number }>;
 }
 
-export const WHATSAPP_MAX_OG_IMAGE_BYTES = 614400; // 600 KB
+export const WHATSAPP_MAX_OG_IMAGE_BYTES = 614400; // Strictly < 600 KB (bytes < 614400)
 export const OG_HEAD_MAX_BYTES = 307200; // First 300 KB of HTML
 export const OG_IMAGE_MIN_WIDTH_PX = 300;
 export const OG_IMAGE_MAX_ASPECT_RATIO = 4; // <= 4:1

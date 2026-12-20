@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "storefront-readiness-auditor",
   "title": "Bulk Storefront Readiness Auditor",
-  "description": "Fast, browserless bulk auditor for Shopify, WooCommerce, and D2C storefronts. Checks Open Graph/WhatsApp previews (including >300 KB image flags), Product JSON-LD schema, canonical SEO, and AI crawler robots.txt permissions (GPTBot, PerplexityBot, ClaudeBot, OAI-SearchBot).",
+  "description": "Fast, browserless bulk auditor for Shopify, WooCommerce, and D2C storefronts. Checks Open Graph/WhatsApp previews (< 600 KB image size limit, og:url, <head> <= 300 KB, dimensions >= 300px & <= 4:1), Product JSON-LD schema, canonical SEO, and AI crawler robots.txt permissions (GPTBot, PerplexityBot, ClaudeBot, OAI-SearchBot).",
   "version": "1.0",
   "meta": {
     "templateId": "ts-empty"

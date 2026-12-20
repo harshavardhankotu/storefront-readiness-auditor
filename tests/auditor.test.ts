@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
@@ -240,9 +242,10 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(heavyRec.ogImageBytes).toBe(WHATSAPP_MAX_OG_IMAGE_BYTES + 4096);
     expect(heavyRec.ogImageOversizedForWhatsApp).toBe(true);
     expect(heavyRec.whatsappPreviewReady).toBe(false);
-    expect(heavyRec.issues.some((i) => i.code === 'OG_IMAGE_OVERSIZED_WHATSAPP')).toBe(true);
+    expect(heavyRec.whatsappPreviewStatus).toBe('NOT_READY');
+    expect(heavyRec.issues.some((i) => i.code === 'OG_IMAGE_OVERSIZED_FOR_WHATSAPP')).toBe(true);
 
-    // 450 KB image MUST PASS under the 600 KB threshold!
+    // 450 KB image MUST PASS under the strict < 600 KB threshold!
     const ok450Rec = await auditStorefrontUrl('https://store.example/ok450kb', {
       client,
       robotsCache,
@@ -252,8 +255,10 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(ok450Rec.ogImageWidth).toBe(1200);
     expect(ok450Rec.ogImageHeight).toBe(630);
     expect(ok450Rec.ogImageDimensionsOk).toBe(true);
+    expect(ok450Rec.ogImageDimensionsStatus).toBe('VERIFIED_OK');
     expect(ok450Rec.ogTagsInHeadFirst300Kb).toBe(true);
     expect(ok450Rec.ogImageOversizedForWhatsApp).toBe(false);
+    expect(ok450Rec.whatsappPreviewStatus).toBe('READY');
     expect(ok450Rec.whatsappPreviewReady).toBe(true);
 
     // Narrow image (<300px) & missing og:url
@@ -312,15 +317,21 @@ describe('Bulk Storefront Readiness Auditor', () => {
       <script type="application/ld+json">{ bad json }</script>
     </head><body>ok</body></html>`;
 
-    const mockFetch = vi.fn(async (input: RequestInfo | URL) => {
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const u = String(input);
       if (u === 'https://shop.example/p/1') {
         return new Response(html, { status: 200, headers: { 'content-type': 'text/html' } });
       }
       if (u === 'https://cdn.example/ok.png') {
-        return new Response('', {
-          status: 200,
-          headers: { 'content-type': 'image/png', 'content-length': '85000' }
+        if ((init?.method || 'GET').toUpperCase() === 'HEAD') {
+          return new Response('', {
+            status: 200,
+            headers: { 'content-type': 'image/png', 'content-length': '85000' }
+          });
+        }
+        return new Response(makePngHeader(1200, 630), {
+          status: 206,
+          headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/85000' }
         });
       }
       if (u === 'https://shop.example/robots.txt') {
@@ -504,5 +515,112 @@ describe('Bulk Storefront Readiness Auditor', () => {
     await expect(
       client.fetch('https://slow.example/page', { timeoutMs: 500, maxRetries: 0 })
     ).rejects.toThrow(/FETCH_TIMEOUT/i);
+  });
+
+  it('proves real undici Agent TCP connection pinning, strict 614,400-byte boundary, relative og:image rejection, unknown dimensions, and actor.json 600 KB metadata', async () => {
+    // 1. .actor/actor.json description reflects < 600 KB image size limit (no stale >300 KB image-size text)
+    const actorJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, '.actor/actor.json'), 'utf8'));
+    expect(actorJson.description).toMatch(/<\s*600\s*KB\s*image/i);
+    expect(actorJson.description).not.toMatch(/>\s*300\s*KB/i);
+
+    // 2. Real undici Agent TCP connection pinning against an ephemeral local HTTP server
+    // Hostname 'nonexistent-pinned-host.invalid' does NOT exist in DNS; connection succeeds ONLY if undici Agent pins TCP directly to 127.0.0.1
+    let observedHostHeader = '';
+    const server = http.createServer((req, res) => {
+      observedHostHeader = String(req.headers.host || '');
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('pinned-ok');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as AddressInfo).port;
+    try {
+      const pinnedClient = new SafeHttpClient({
+        resolverFn: async () => ({
+          url: new URL(`http://nonexistent-pinned-host.invalid:${port}/check`),
+          hostname: 'nonexistent-pinned-host.invalid',
+          pinnedAddress: '127.0.0.1',
+          pinnedFamily: 4
+        })
+      });
+      const res = await pinnedClient.fetch(`http://nonexistent-pinned-host.invalid:${port}/check`, {
+        maxRetries: 0,
+        timeoutMs: 3000
+      });
+      expect(res.status).toBe(200);
+      expect(res.body).toBe('pinned-ok');
+      expect(observedHostHeader).toBe(`nonexistent-pinned-host.invalid:${port}`);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    // 3. Relative og:image, exact 614,400-byte boundary, and unsupported SVG format (unknown dimensions)
+    const relHtml = `<!doctype html><html><head>
+      <title>Relative OG Image Test Product Page</title>
+      <meta name="description" content="Testing relative og:image rejection even when resolved URL returns HTTP 200." />
+      <link rel="canonical" href="https://edge.example/rel" />
+      <meta property="og:title" content="Relative Image" />
+      <meta property="og:description" content="Relative URL test." />
+      <meta property="og:url" content="https://edge.example/rel" />
+      <meta property="og:image" content="/img/card.png" />
+    </head><body>ok</body></html>`;
+
+    const exact600Html = relHtml
+      .replace(/https:\/\/edge\.example\/rel/g, 'https://edge.example/exact600')
+      .replace('/img/card.png', 'https://cdn.example/exact600.png');
+
+    const svgHtml = relHtml
+      .replace(/https:\/\/edge\.example\/rel/g, 'https://edge.example/svg')
+      .replace('/img/card.png', 'https://cdn.example/card.svg');
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (u === 'https://edge.example/rel') return new Response(relHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://edge.example/exact600') return new Response(exact600Html, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://edge.example/svg') return new Response(svgHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://edge.example/img/card.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '20000' } });
+        return new Response(makePngHeader(1200, 630), { status: 206, headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/20000' } });
+      }
+      if (u === 'https://cdn.example/exact600.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '614400' } });
+        return new Response(makePngHeader(1200, 630), { status: 206, headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/614400' } });
+      }
+      if (u === 'https://cdn.example/card.svg') {
+        const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/svg+xml', 'content-length': String(svgBytes.byteLength) } });
+        return new Response(svgBytes, { status: 206, headers: { 'content-type': 'image/svg+xml', 'content-range': `bytes 0-${svgBytes.byteLength - 1}/${svgBytes.byteLength}` } });
+      }
+      if (u === 'https://edge.example/robots.txt') return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      return new Response('', { status: 404 });
+    });
+
+    const client = new SafeHttpClient({ fetchImpl: mockFetch, skipDns: true });
+    const robotsCache = new RobotsCache();
+
+    // Relative og:image must fail even though resolved URL returned 200 OK
+    const relRec = await auditStorefrontUrl('https://edge.example/rel', { client, robotsCache, checkOgImageSize: true });
+    expect(relRec.ogImageRaw).toBe('/img/card.png');
+    expect(relRec.ogImageIsAbsoluteUrl).toBe(false);
+    expect(relRec.ogImageStatus).toBe(200);
+    expect(relRec.issues.some((i) => i.code === 'OG_IMAGE_NOT_ABSOLUTE_URL')).toBe(true);
+    expect(relRec.whatsappPreviewStatus).toBe('NOT_READY');
+    expect(relRec.whatsappPreviewReady).toBe(false);
+
+    // Exactly 614,400 bytes MUST fail strictly < 600 KB
+    const exactRec = await auditStorefrontUrl('https://edge.example/exact600', { client, robotsCache, checkOgImageSize: true });
+    expect(exactRec.ogImageBytes).toBe(614400);
+    expect(exactRec.ogImageOversizedForWhatsApp).toBe(true);
+    expect(exactRec.issues.some((i) => i.code === 'OG_IMAGE_OVERSIZED_FOR_WHATSAPP')).toBe(true);
+    expect(exactRec.whatsappPreviewStatus).toBe('NOT_READY');
+    expect(exactRec.whatsappPreviewReady).toBe(false);
+
+    // Unsupported SVG format with no dimension meta tags -> UNKNOWN, never READY
+    const svgRec = await auditStorefrontUrl('https://edge.example/svg', { client, robotsCache, checkOgImageSize: true });
+    expect(svgRec.ogImageDimensionsStatus).toBe('UNKNOWN');
+    expect(svgRec.ogImageDimensionsOk).toBeNull();
+    expect(svgRec.issues.some((i) => i.code === 'OG_IMAGE_DIMENSIONS_UNKNOWN')).toBe(true);
+    expect(svgRec.whatsappPreviewStatus).toBe('UNKNOWN');
+    expect(svgRec.whatsappPreviewReady).toBe(false);
   });
 });

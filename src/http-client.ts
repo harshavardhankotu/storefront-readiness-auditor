@@ -538,7 +538,7 @@ export class SafeHttpClient {
    */
   public async probeOgImage(
     imageUrl: string,
-    options?: { timeoutMs?: number; userAgent?: string }
+    options?: { timeoutMs?: number; userAgent?: string; signal?: AbortSignal }
   ): Promise<OgImageProbeResult> {
     const timeoutMs = Math.min(MAX_REQUEST_TIMEOUT_MS, options?.timeoutMs ?? 6000);
     const userAgent = options?.userAgent?.trim() || this.defaultUserAgent;
@@ -550,7 +550,8 @@ export class SafeHttpClient {
         maxRetries: 1,
         maxRedirects: 4,
         accept: 'image/*,*/*;q=0.8',
-        userAgent
+        userAgent,
+        signal: options?.signal
       });
 
       if (headRes.status === 404 || headRes.status === 410) {
@@ -576,7 +577,8 @@ export class SafeHttpClient {
             Range: `bytes=0-${DIMENSION_SAMPLE_BYTES - 1}`
           }
         },
-        timeoutMs
+        timeoutMs,
+        options?.signal
       );
 
       try {

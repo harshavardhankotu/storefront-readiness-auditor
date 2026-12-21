@@ -99,6 +99,12 @@ export function classifyLlmsTxt(status: number | null, body: string, contentType
   };
 }
 
+function hasNonEmptyEntry(val: unknown): boolean {
+  if (Array.isArray(val)) return val.length > 0;
+  if (val && typeof val === 'object') return Object.keys(val as Record<string, unknown>).length > 0;
+  return false;
+}
+
 export function parseUcpProfile(
   status: number | null,
   body: string
@@ -118,9 +124,24 @@ export function parseUcpProfile(
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { hasValidUcpProfile: false, ucpCapabilities: [] };
     }
+    const root = parsed as Record<string, unknown>;
+    const ucpNode =
+      root.ucp && typeof root.ucp === 'object' && !Array.isArray(root.ucp)
+        ? (root.ucp as Record<string, unknown>)
+        : null;
+    if (!ucpNode) {
+      return { hasValidUcpProfile: false, ucpCapabilities: [] };
+    }
+    const version = typeof ucpNode.version === 'string' ? ucpNode.version.trim() : '';
+    const hasServices = hasNonEmptyEntry(ucpNode.services);
+    const hasCapabilities = hasNonEmptyEntry(ucpNode.capabilities);
+    const ucpCapabilities = extractCapabilitiesFromUcpJson(root);
+    if (!version || (!hasServices && !hasCapabilities && ucpCapabilities.length === 0)) {
+      return { hasValidUcpProfile: false, ucpCapabilities: [] };
+    }
     return {
       hasValidUcpProfile: true,
-      ucpCapabilities: extractCapabilitiesFromUcpJson(parsed as Record<string, unknown>)
+      ucpCapabilities
     };
   } catch {
     return { hasValidUcpProfile: false, ucpCapabilities: [] };

@@ -30,6 +30,9 @@ interface ProductExtraction {
   productCurrency: string;
   productAvailability: string;
   productGtin: string;
+  productMpn: string;
+  productSku: string;
+  invalidGtinRaw: string;
   hasAggregateRating: boolean;
   hasShippingDetails: boolean;
   hasReturnPolicy: boolean;
@@ -122,6 +125,32 @@ function hasValidAggregateRating(val: unknown): boolean {
   );
 }
 
+/**
+ * Validates GS1 GTIN-8, GTIN-12 (UPC-A), GTIN-13 (EAN-13), or GTIN-14 check digits.
+ */
+export function isValidGs1Gtin(raw: string): boolean {
+  const digits = String(raw || '').replace(/[\s-]+/g, '').trim();
+  if (!/^(?:\d{8}|\d{12}|\d{13}|\d{14})$/.test(digits)) return false;
+  let sum = 0;
+  let weight = 3;
+  for (let i = digits.length - 2; i >= 0; i--) {
+    sum += Number(digits[i]) * weight;
+    weight = weight === 3 ? 1 : 3;
+  }
+  const expectedCheck = (10 - (sum % 10)) % 10;
+  return expectedCheck === Number(digits[digits.length - 1]);
+}
+
+function asObjectArray(val: unknown): Record<string, unknown>[] {
+  if (Array.isArray(val)) {
+    return val.filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v)));
+  }
+  if (val && typeof val === 'object' && !Array.isArray(val)) {
+    return [val as Record<string, unknown>];
+  }
+  return [];
+}
+
 function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtraction {
   const productNode = nodes.find((n) =>
     extractNodeTypes(n).some((t) => t.toLowerCase() === 'product' || t.toLowerCase() === 'productgroup')
@@ -135,6 +164,9 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
       productCurrency: '',
       productAvailability: '',
       productGtin: '',
+      productMpn: '',
+      productSku: '',
+      invalidGtinRaw: '',
       hasAggregateRating: false,
       hasShippingDetails: false,
       hasReturnPolicy: false,
@@ -143,49 +175,71 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
     };
   }
 
-  const productName = firstNonEmptyString(productNode.name);
-  const productImage = firstNonEmptyString(productNode.image);
+  // Modern Shopify ProductGroup JSON-LD stores offers, image, gtin, mpn, and sku inside hasVariant[].
+  const variantNodes = asObjectArray(productNode.hasVariant);
+  const candidateOfferNodes: Record<string, unknown>[] = [
+    ...asObjectArray(productNode.offers),
+    ...variantNodes.flatMap((v) => asObjectArray(v.offers))
+  ];
+  const offerNode = candidateOfferNodes[0] ?? null;
 
-  let offerNode: Record<string, unknown> | null = null;
-  const rawOffers = productNode.offers;
-  if (Array.isArray(rawOffers)) {
-    offerNode = (rawOffers.find((o) => o && typeof o === 'object') as Record<string, unknown>) ?? null;
-  } else if (rawOffers && typeof rawOffers === 'object') {
-    offerNode = rawOffers as Record<string, unknown>;
+  const productName = firstNonEmptyString(productNode.name) || variantNodes.map((v) => firstNonEmptyString(v.name)).find(Boolean) || '';
+  const productImage =
+    firstNonEmptyString(productNode.image) ||
+    variantNodes.map((v) => firstNonEmptyString(v.image)).find(Boolean) ||
+    '';
+
+  let productPrice = '';
+  let productCurrency = '';
+  let rawAvailability = '';
+  for (const off of candidateOfferNodes) {
+    if (!productPrice) productPrice = firstNonEmptyString(off.price ?? off.lowPrice ?? off.highPrice);
+    if (!productCurrency) productCurrency = firstNonEmptyString(off.priceCurrency);
+    if (!rawAvailability) rawAvailability = firstNonEmptyString(off.availability);
+    if (productPrice && productCurrency && rawAvailability) break;
   }
-
-  const productPrice = offerNode
-    ? firstNonEmptyString(offerNode.price ?? offerNode.lowPrice ?? offerNode.highPrice)
-    : '';
-  const productCurrency = offerNode ? firstNonEmptyString(offerNode.priceCurrency) : '';
-  const rawAvailability = offerNode ? firstNonEmptyString(offerNode.availability) : '';
   const productAvailability = rawAvailability
     ? rawAvailability.replace(/^https?:\/\/schema\.org\//i, '')
     : '';
 
-  const productGtin =
-    firstNonEmptyString(
-      productNode.gtin ??
-        productNode.gtin14 ??
-        productNode.gtin13 ??
-        productNode.gtin12 ??
-        productNode.gtin8 ??
-        productNode.mpn ??
-        productNode.sku ??
-        offerNode?.gtin ??
-        offerNode?.gtin13 ??
-        offerNode?.gtin12 ??
-        offerNode?.gtin8 ??
-        offerNode?.mpn ??
-        offerNode?.sku
+  const identifierNodes: Record<string, unknown>[] = [productNode, ...candidateOfferNodes, ...variantNodes];
+  let productGtin = '';
+  let invalidGtinRaw = '';
+  for (const node of identifierNodes) {
+    const rawGtin = firstNonEmptyString(
+      node.gtin ?? node.gtin14 ?? node.gtin13 ?? node.gtin12 ?? node.gtin8
     );
-  const hasAggregateRating = hasValidAggregateRating(productNode.aggregateRating);
+    if (!rawGtin) continue;
+    if (isValidGs1Gtin(rawGtin)) {
+      productGtin = rawGtin.replace(/[\s-]+/g, '').trim();
+      invalidGtinRaw = '';
+      break;
+    } else if (!invalidGtinRaw) {
+      invalidGtinRaw = rawGtin;
+    }
+  }
+
+  let productMpn = '';
+  let productSku = '';
+  for (const node of identifierNodes) {
+    if (!productMpn) productMpn = firstNonEmptyString(node.mpn);
+    if (!productSku) productSku = firstNonEmptyString(node.sku);
+    if (productMpn && productSku) break;
+  }
+
+  const hasAggregateRating =
+    hasValidAggregateRating(productNode.aggregateRating) ||
+    variantNodes.some((v) => hasValidAggregateRating(v.aggregateRating));
   const hasShippingDetails =
+    hasNonEmptyObjectOrArray(productNode.shippingDetails) ||
     hasNonEmptyObjectOrArray(offerNode?.shippingDetails) ||
-    hasNonEmptyObjectOrArray(productNode.shippingDetails);
+    candidateOfferNodes.some((off) => hasNonEmptyObjectOrArray(off.shippingDetails)) ||
+    variantNodes.some((v) => hasNonEmptyObjectOrArray(v.shippingDetails));
   const hasReturnPolicy =
+    hasNonEmptyObjectOrArray(productNode.hasMerchantReturnPolicy) ||
     hasNonEmptyObjectOrArray(offerNode?.hasMerchantReturnPolicy) ||
-    hasNonEmptyObjectOrArray(productNode.hasMerchantReturnPolicy);
+    candidateOfferNodes.some((off) => hasNonEmptyObjectOrArray(off.hasMerchantReturnPolicy)) ||
+    variantNodes.some((v) => hasNonEmptyObjectOrArray(v.hasMerchantReturnPolicy));
 
   const missing: string[] = [];
   if (!productName) missing.push('name');
@@ -208,6 +262,9 @@ function extractProductSchema(nodes: Record<string, unknown>[]): ProductExtracti
     productCurrency,
     productAvailability,
     productGtin,
+    productMpn,
+    productSku,
+    invalidGtinRaw,
     hasAggregateRating,
     hasShippingDetails,
     hasReturnPolicy,
@@ -221,9 +278,10 @@ function calculateReadinessScore(issues: AuditIssue[]): number {
   for (const issue of issues) {
     if (issue.severity === 'CRITICAL') {
       score -= 18;
-    } else {
+    } else if (issue.severity === 'WARNING') {
       score -= 6;
     }
+    // INFO issues carry 0 score penalty.
   }
   return Math.max(0, Math.min(100, score));
 }
@@ -277,6 +335,8 @@ function buildErrorRecord(
     productCurrency: '',
     productAvailability: '',
     productGtin: '',
+    productMpn: '',
+    productSku: '',
     hasAggregateRating: false,
     hasShippingDetails: false,
     hasReturnPolicy: false,
@@ -496,12 +556,19 @@ export async function auditStorefrontUrl(
     ''
   ).trim();
   const ogUrl = rawOgUrl ? resolveMaybeRelativeUrl(rawOgUrl, finalUrl) : '';
-  const ogImageRaw = (
+  const ogImageStandardRaw = (
     $('meta[property="og:image"]').attr('content') ??
-    $('meta[property="og:image:secure_url"]').attr('content') ??
     $('meta[name="og:image"]').attr('content') ??
     ''
   ).trim();
+  const ogImageSecureRaw = (
+    $('meta[property="og:image:secure_url"]').attr('content') ?? ''
+  ).trim();
+  // Prefer an absolute https:// og:image:secure_url when og:image is http:// (standard Shopify output).
+  const ogImageRaw =
+    /^https:\/\//i.test(ogImageSecureRaw) && !/^https:\/\//i.test(ogImageStandardRaw)
+      ? ogImageSecureRaw
+      : (ogImageStandardRaw || ogImageSecureRaw);
   const ogImageIsAbsoluteUrl = /^https?:\/\//i.test(ogImageRaw);
   const ogImage = ogImageRaw ? resolveMaybeRelativeUrl(ogImageRaw, finalUrl) : '';
   const ogImageIsHttps = /^https:\/\//i.test(ogImageRaw);
@@ -629,7 +696,8 @@ export async function auditStorefrontUrl(
 
     if (options.checkOgImageSize) {
       const probe = await options.client.probeOgImage(ogImage, {
-        userAgent: options.userAgent
+        userAgent: options.userAgent,
+        signal: options.signal
       });
       ogImageStatus = probe.status;
       ogImageContentType = probe.contentType;
@@ -786,6 +854,15 @@ export async function auditStorefrontUrl(
         evidence: `Missing: ${productInfo.missingProductSchemaFields.join(', ')}`
       });
     }
+    if (productInfo.invalidGtinRaw) {
+      issues.push({
+        code: 'PRODUCT_GTIN_INVALID',
+        severity: 'WARNING',
+        category: 'AGENTIC_COMMERCE',
+        message: 'Product JSON-LD GTIN failed GS1 check-digit validation.',
+        evidence: productInfo.invalidGtinRaw
+      });
+    }
     if (productInfo.missingAgenticProductFields.length > 0) {
       issues.push({
         code: 'AGENTIC_PRODUCT_SCHEMA_INCOMPLETE',
@@ -836,12 +913,13 @@ export async function auditStorefrontUrl(
     });
   }
 
-  const blockedShoppingAgents: string[] = [];
-  if (!allowsOaiSearchBot) blockedShoppingAgents.push('OAI-SearchBot');
+  const blockedDiscoveryAgents: string[] = [];
+  if (!allowsOaiSearchBot) blockedDiscoveryAgents.push('OAI-SearchBot');
+  if (!allowsPerplexityBot) blockedDiscoveryAgents.push('PerplexityBot');
+  if (!allowsClaudeSearchBot) blockedDiscoveryAgents.push('Claude-SearchBot');
+  const blockedShoppingAgents: string[] = [...blockedDiscoveryAgents];
   if (!allowsChatGptUser) blockedShoppingAgents.push('ChatGPT-User');
-  if (!allowsPerplexityBot) blockedShoppingAgents.push('PerplexityBot');
   if (!allowsPerplexityUser) blockedShoppingAgents.push('Perplexity-User');
-  if (!allowsClaudeSearchBot) blockedShoppingAgents.push('Claude-SearchBot');
   if (!allowsClaudeUser) blockedShoppingAgents.push('Claude-User');
   if (blockedShoppingAgents.length > 0) {
     issues.push({
@@ -861,9 +939,9 @@ export async function auditStorefrontUrl(
   if (blockedTrainingCrawlers.length > 0) {
     issues.push({
       code: 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS',
-      severity: 'WARNING',
+      severity: 'INFO',
       category: 'CRAWLABILITY',
-      message: `robots.txt blocks AI training crawler(s): ${blockedTrainingCrawlers.join(', ')}.`,
+      message: `robots.txt blocks AI training crawler(s): ${blockedTrainingCrawlers.join(', ')} (informational; no score penalty).`,
       evidence: `Disallowed path: ${pathWithSearch}`
     });
   }
@@ -881,15 +959,15 @@ export async function auditStorefrontUrl(
     if (!agentic.hasLlmsTxt) {
       issues.push({
         code: 'LLMS_TXT_MISSING',
-        severity: 'WARNING',
+        severity: 'INFO',
         category: 'AGENTIC_COMMERCE',
-        message: 'Storefront does not expose a valid plain-text /llms.txt file.',
+        message: 'Optional /llms.txt file not found (informational; no score penalty).',
         evidence: `HTTP ${agentic.llmsTxtStatus ?? 'UNKNOWN'}`
       });
     } else if (agentic.llmsTxtSource === 'SHOPIFY_DEFAULT') {
       issues.push({
         code: 'LLMS_TXT_SHOPIFY_DEFAULT',
-        severity: 'WARNING',
+        severity: 'INFO',
         category: 'AGENTIC_COMMERCE',
         message: '/llms.txt matches Shopify’s default auto-generated template instead of custom merchant guidance.',
         evidence: 'llmsTxtSource=SHOPIFY_DEFAULT'
@@ -897,12 +975,12 @@ export async function auditStorefrontUrl(
     }
   }
 
+  // Do not fail agenticCommerceReady solely due to optional /llms.txt or user-directed fetchers (ChatGPT-User / Perplexity-User / Claude-User).
   const agenticCommerceReady = Boolean(
     productInfo.hasProductJsonLd &&
       productInfo.missingAgenticProductFields.length === 0 &&
       agentic.hasValidUcpProfile &&
-      agentic.hasLlmsTxt &&
-      blockedShoppingAgents.length === 0
+      blockedDiscoveryAgents.length === 0
   );
 
   const isIndexable = res.status >= 200 && res.status < 300 && !hasNoindex && allowsGooglebot;
@@ -944,6 +1022,8 @@ export async function auditStorefrontUrl(
     productCurrency: productInfo.productCurrency,
     productAvailability: productInfo.productAvailability,
     productGtin: productInfo.productGtin,
+    productMpn: productInfo.productMpn,
+    productSku: productInfo.productSku,
     hasAggregateRating: productInfo.hasAggregateRating,
     hasShippingDetails: productInfo.hasShippingDetails,
     hasReturnPolicy: productInfo.hasReturnPolicy,

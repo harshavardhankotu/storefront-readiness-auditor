@@ -9,7 +9,7 @@ import {
   classifyLlmsTxt,
   parseUcpProfile
 } from '../src/agentic-discovery-cache.js';
-import { auditStorefrontUrl } from '../src/auditor.js';
+import { auditStorefrontUrl, isValidGs1Gtin } from '../src/auditor.js';
 import { parseImageDimensions, SafeHttpClient } from '../src/http-client.js';
 import { buildChargeIdempotencyKey, normalizeActorInput, runAuditPipeline } from '../src/main.js';
 import { isBotAllowedByRobots, parseRobotsTxt, RobotsCache } from '../src/robots-cache.js';
@@ -697,20 +697,43 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(savedSummary?.stoppedByChargeLimit).toBe(true);
   });
 
-  it('audits /.well-known/ucp, /llms.txt (CUSTOM vs SHOPIFY_DEFAULT vs NONE), split AI shopping vs training bots, and all 6 Product JSON-LD agentic fields', async () => {
-    // Unit-level parser checks
-    expect(parseUcpProfile(200, '{"ucp":{"capabilities":{"dev.ucp.shopping.checkout":{}}}}')).toEqual({
+  it('audits /.well-known/ucp (strict schema), /llms.txt (CUSTOM vs SHOPIFY_DEFAULT vs NONE), split AI bots (0 penalty for training opt-outs), and all 6 Product JSON-LD agentic fields', async () => {
+    // Strict UCP structural checks: reject empty {}, error objects, arrays, and missing version/capabilities
+    expect(
+      parseUcpProfile(
+        200,
+        '{"ucp":{"version":"2026-08-25","capabilities":{"dev.ucp.shopping.checkout":{}}}}'
+      )
+    ).toEqual({
       hasValidUcpProfile: true,
       ucpCapabilities: ['dev.ucp.shopping.checkout']
+    });
+    expect(parseUcpProfile(200, '{}')).toEqual({
+      hasValidUcpProfile: false,
+      ucpCapabilities: []
+    });
+    expect(parseUcpProfile(200, '{"error":"not found"}')).toEqual({
+      hasValidUcpProfile: false,
+      ucpCapabilities: []
+    });
+    expect(parseUcpProfile(200, '{"ucp":{"capabilities":["dev.ucp.shopping.checkout"]}}')).toEqual({
+      hasValidUcpProfile: false,
+      ucpCapabilities: []
     });
     expect(parseUcpProfile(200, '["not-an-object"]')).toEqual({
       hasValidUcpProfile: false,
       ucpCapabilities: []
     });
-    expect(parseUcpProfile(404, '{"capabilities":["x"]}')).toEqual({
+    expect(parseUcpProfile(404, '{"ucp":{"version":"2026-08-25","capabilities":["x"]}}')).toEqual({
       hasValidUcpProfile: false,
       ucpCapabilities: []
     });
+
+    // GS1 GTIN check-digit validation
+    expect(isValidGs1Gtin('853444007032')).toBe(true); // Ridge UPC-A
+    expect(isValidGs1Gtin('5063167936273')).toBe(true); // Gymshark EAN-13
+    expect(isValidGs1Gtin('853444007039')).toBe(false); // Bad check digit
+    expect(isValidGs1Gtin('WOMENS_TREE_BREEZERS')).toBe(false); // SKU/handle, not GTIN
 
     expect(classifyLlmsTxt(200, '# Agent Instructions\nThis store supports Shopify Storefront MCP at /api/mcp and /products.json', 'text/plain')).toEqual({
       hasLlmsTxt: true,
@@ -873,6 +896,9 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(readyRec.allowsAmazonbot).toBe(false);
     expect(readyRec.agenticCommerceReady).toBe(true);
     expect(readyRec.issues.some((i) => i.code === 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS')).toBe(true);
+    expect(
+      readyRec.issues.find((i) => i.code === 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS')?.severity
+    ).toBe('INFO');
     expect(readyRec.issues.some((i) => i.code === 'ROBOTS_BLOCKS_AI_SHOPPING_AGENTS')).toBe(false);
 
     const shopifyRec = collected.find((r) => r.url === 'https://shopify-def.example/products/mug')!;
@@ -893,9 +919,232 @@ describe('Bulk Storefront Readiness Auditor', () => {
     expect(shopifyRec.issues.some((i) => i.code === 'UCP_PROFILE_MISSING_OR_INVALID')).toBe(true);
     expect(shopifyRec.issues.some((i) => i.code === 'AGENTIC_PRODUCT_SCHEMA_INCOMPLETE')).toBe(true);
 
-    // Aggregate run SUMMARY metrics
+    // Aggregate run SUMMARY metrics aligned with per-page readiness
     expect(summary.ucpReadyOrigins).toBe(1);
     expect(summary.llmsTxtCustomOrigins).toBe(1);
-    expect(summary.agenticProductReadyCount).toBe(2);
+    expect(summary.productSchemaCompleteCount).toBe(2);
+    expect(summary.agenticCommerceReadyCount).toBe(2);
+  });
+
+  it('preserves rows in non-PPE mode, saves before charging, handles ProductGroup.hasVariant[], og:image:secure_url, and separates GTIN/MPN/SKU', async () => {
+    // 1. Non-PPE mode (chargedCount: 0, eventChargeLimitReached: false) MUST save all rows
+    const nonPpeFetch = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.endsWith('/robots.txt')) return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      return new Response('<html><head><title>Free Mode Test Product Page</title></head><body>ok</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' }
+      });
+    });
+    const order: string[] = [];
+    const nonPpePushed: StorefrontAuditRecord[] = [];
+    const nonPpeSummary = await runAuditPipeline(
+      normalizeActorInput({
+        urls: ['https://free.example/1', 'https://free.example/2'],
+        concurrency: 2,
+        checkOgImageSize: false
+      }),
+      {
+        client: new SafeHttpClient({ fetchImpl: nonPpeFetch, skipDns: true }),
+        robotsCache: new RobotsCache(),
+        pushData: async (rec) => {
+          order.push(`push:${rec.url}`);
+          nonPpePushed.push(rec);
+        },
+        chargePageAudited: async (key) => {
+          order.push(`charge:${key}`);
+          return { eventChargeLimitReached: false, chargedCount: 0 };
+        },
+        setSummary: async () => {}
+      }
+    );
+    expect(nonPpePushed.length).toBe(2);
+    expect(nonPpeSummary.totalUrlsAudited).toBe(2);
+    expect(nonPpeSummary.totalChargedEvents).toBe(0);
+    expect(nonPpeSummary.stoppedByChargeLimit).toBe(false);
+    // Strictly push before charge on first committed item
+    expect(order[0].startsWith('push:')).toBe(true);
+    expect(order[1].startsWith('charge:')).toBe(true);
+
+    // 2. If pushData() throws, chargePageAudited() MUST NOT be called
+    const chargeAfterFail = vi.fn(async () => ({ eventChargeLimitReached: false, chargedCount: 1 }));
+    await expect(
+      runAuditPipeline(
+        normalizeActorInput({ urls: ['https://free.example/1'], concurrency: 1, checkOgImageSize: false }),
+        {
+          client: new SafeHttpClient({ fetchImpl: nonPpeFetch, skipDns: true }),
+          robotsCache: new RobotsCache(),
+          pushData: async () => {
+            throw new Error('DATASET_WRITE_FAILED');
+          },
+          chargePageAudited: chargeAfterFail,
+          setSummary: async () => {}
+        }
+      )
+    ).rejects.toThrow('DATASET_WRITE_FAILED');
+    expect(chargeAfterFail).not.toHaveBeenCalled();
+
+    // 3. Shopify ProductGroup.hasVariant[] + og:image:secure_url + GTIN/MPN/SKU separation + 0 penalty for training bots
+    const pgHtml = `<!doctype html><html><head>
+      <title>Minimalist Aluminum Wallet — Valid Storefront Title</title>
+      <meta name="description" content="Complete product page verifying ProductGroup.hasVariant extraction and og:image:secure_url precedence." />
+      <link rel="canonical" href="https://variant.example/products/wallet" />
+      <meta property="og:title" content="Aluminum Wallet" />
+      <meta property="og:description" content="Slim RFID wallet." />
+      <meta property="og:url" content="https://variant.example/products/wallet" />
+      <meta property="og:image" content="http://variant.example/cdn/wallet.png" />
+      <meta property="og:image:secure_url" content="https://variant.example/cdn/wallet.png" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'ProductGroup',
+        name: 'Aluminum Wallet',
+        sku: 'PARENT_HANDLE_SKU',
+        hasVariant: [
+          {
+            '@type': 'Product',
+            image: 'https://variant.example/cdn/wallet.png',
+            sku: 'A0450',
+            mpn: 'MPN-99',
+            gtin12: '853444007032',
+            offers: {
+              '@type': 'Offer',
+              price: '76.00',
+              priceCurrency: 'USD',
+              availability: 'http://schema.org/InStock',
+              shippingDetails: { '@type': 'OfferShippingDetails' },
+              hasMerchantReturnPolicy: { '@type': 'MerchantReturnPolicy' }
+            }
+          }
+        ],
+        aggregateRating: { '@type': 'AggregateRating', ratingValue: '4.8', reviewCount: '50' }
+      })}</script>
+    </head><body>ok</body></html>`;
+
+    const badGtinSkuHtml = `<!doctype html><html><head>
+      <title>SKU Only And Malformed GTIN Product Page</title>
+      <meta name="description" content="Product page with only SKU and bad GTIN check digit to prove zero false-positive GTIN." />
+      <link rel="canonical" href="https://sku.example/products/flat" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'ProductGroup',
+        name: 'Tree Breezer',
+        sku: 'WOMENS_TREE_BREEZERS',
+        gtin12: '853444007039',
+        offers: { price: '105', priceCurrency: 'USD', availability: 'https://schema.org/InStock' }
+      })}</script>
+    </head><body>ok</body></html>`;
+
+    const liveMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(input);
+      const method = (init?.method || 'GET').toUpperCase();
+      if (u === 'https://variant.example/products/wallet') return new Response(pgHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://variant.example/cdn/wallet.png') {
+        if (method === 'HEAD') return new Response('', { status: 200, headers: { 'content-type': 'image/png', 'content-length': '15000' } });
+        return new Response(makePngHeader(800, 800), { status: 206, headers: { 'content-type': 'image/png', 'content-range': 'bytes 0-23/15000' } });
+      }
+      if (u === 'https://variant.example/robots.txt') {
+        // Blocks training bots only + user-directed ChatGPT-User; allows automated discovery bots
+        return new Response(
+          'User-agent: GPTBot\nDisallow: /\nUser-agent: ClaudeBot\nDisallow: /\nUser-agent: ChatGPT-User\nDisallow: /\n',
+          { status: 200 }
+        );
+      }
+      if (u === 'https://variant.example/.well-known/ucp') {
+        return new Response(
+          JSON.stringify({ ucp: { version: '2026-08-25', services: { 'dev.ucp.shopping': {} } } }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      // Optional /llms.txt missing -> MUST NOT fail agenticCommerceReady!
+      if (u === 'https://variant.example/llms.txt') return new Response('not found', { status: 404 });
+      if (u === 'https://sku.example/products/flat') return new Response(badGtinSkuHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://sku.example/robots.txt') return new Response('User-agent: *\nAllow: /\n', { status: 200 });
+      return new Response('', { status: 404 });
+    });
+
+    const client = new SafeHttpClient({ fetchImpl: liveMock, skipDns: true });
+    const robotsCache = new RobotsCache();
+    const agenticCache = new AgenticDiscoveryCache();
+
+    const pgRec = await auditStorefrontUrl('https://variant.example/products/wallet', {
+      client,
+      robotsCache,
+      agenticDiscoveryCache: agenticCache,
+      checkOgImageSize: true
+    });
+    expect(pgRec.ogImageIsHttps).toBe(true);
+    expect(pgRec.ogImage).toBe('https://variant.example/cdn/wallet.png');
+    expect(pgRec.whatsappPreviewReady).toBe(true);
+    expect(pgRec.productPrice).toBe('76.00');
+    expect(pgRec.productCurrency).toBe('USD');
+    expect(pgRec.productAvailability).toBe('InStock');
+    expect(pgRec.productGtin).toBe('853444007032');
+    expect(pgRec.productMpn).toBe('MPN-99');
+    expect(pgRec.productSku).toBe('PARENT_HANDLE_SKU');
+    expect(pgRec.hasAggregateRating).toBe(true);
+    expect(pgRec.hasShippingDetails).toBe(true);
+    expect(pgRec.hasReturnPolicy).toBe(true);
+    expect(pgRec.missingAgenticProductFields).toEqual([]);
+    // Missing optional /llms.txt and blocked ChatGPT-User MUST NOT fail agenticCommerceReady
+    expect(pgRec.hasLlmsTxt).toBe(false);
+    expect(pgRec.allowsChatGptUser).toBe(false);
+    expect(pgRec.agenticCommerceReady).toBe(true);
+    expect(pgRec.issues.find((i) => i.code === 'LLMS_TXT_MISSING')?.severity).toBe('INFO');
+    expect(pgRec.issues.find((i) => i.code === 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS')?.severity).toBe('INFO');
+
+    const skuRec = await auditStorefrontUrl('https://sku.example/products/flat', {
+      client,
+      robotsCache,
+      checkOgImageSize: false
+    });
+    expect(skuRec.productGtin).toBe('');
+    expect(skuRec.productSku).toBe('WOMENS_TREE_BREEZERS');
+    expect(skuRec.missingAgenticProductFields).toContain('gtin');
+    expect(skuRec.issues.some((i) => i.code === 'PRODUCT_GTIN_INVALID')).toBe(true);
+
+    // Zero score penalty check: clean page blocking ONLY training crawlers scores 100
+    const scoreHtml = `<!doctype html><html><head>
+      <title>Perfect Score With Training Bots Blocked</title>
+      <meta name="description" content="Verifying that blocking GPTBot, ClaudeBot, Google-Extended, and Amazonbot carries zero score penalty." />
+      <link rel="canonical" href="https://perfect.example/p" />
+      <meta property="og:title" content="Perfect" />
+      <meta property="og:description" content="Perfect preview." />
+      <meta property="og:url" content="https://perfect.example/p" />
+      <meta property="og:image" content="https://perfect.example/i.png" />
+      <meta property="og:image:width" content="1200" />
+      <meta property="og:image:height" content="630" />
+      <script type="application/ld+json">${JSON.stringify({
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        name: 'Perfect Item',
+        image: 'https://perfect.example/i.png',
+        gtin12: '853444007032',
+        aggregateRating: { '@type': 'AggregateRating', ratingValue: '5', reviewCount: '10' },
+        offers: {
+          price: '100',
+          priceCurrency: 'USD',
+          availability: 'https://schema.org/InStock',
+          shippingDetails: { '@type': 'OfferShippingDetails' },
+          hasMerchantReturnPolicy: { '@type': 'MerchantReturnPolicy' }
+        }
+      })}</script>
+    </head><body>ok</body></html>`;
+    const perfMock = vi.fn(async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u === 'https://perfect.example/p') return new Response(scoreHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+      if (u === 'https://perfect.example/robots.txt') {
+        return new Response('User-agent: GPTBot\nDisallow: /\nUser-agent: ClaudeBot\nDisallow: /\nUser-agent: Google-Extended\nDisallow: /\nUser-agent: Amazonbot\nDisallow: /\n', { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+    const perfRec = await auditStorefrontUrl('https://perfect.example/p', {
+      client: new SafeHttpClient({ fetchImpl: perfMock, skipDns: true }),
+      robotsCache: new RobotsCache(),
+      checkOgImageSize: false
+    });
+    expect(perfRec.readinessScore).toBe(100);
+    expect(perfRec.warningCount).toBe(0);
+    expect(perfRec.criticalCount).toBe(0);
+    expect(perfRec.issues.find((i) => i.code === 'ROBOTS_BLOCKS_AI_TRAINING_CRAWLERS')?.severity).toBe('INFO');
   });
 });

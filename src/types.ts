@@ -1,4 +1,4 @@
-export type IssueSeverity = 'CRITICAL' | 'WARNING';
+export type IssueSeverity = 'CRITICAL' | 'WARNING' | 'INFO';
 
 export type IssueCategory =
   | 'FETCH'
@@ -79,6 +79,8 @@ export interface StorefrontAuditRecord {
   productCurrency: string;
   productAvailability: string;
   productGtin: string;
+  productMpn: string;
+  productSku: string;
   hasAggregateRating: boolean;
   hasShippingDetails: boolean;
   hasReturnPolicy: boolean;
@@ -142,7 +144,8 @@ export interface RunSummary {
   averageReadinessScore: number;
   whatsappReadyCount: number;
   withProductJsonLdCount: number;
-  agenticProductReadyCount: number;
+  productSchemaCompleteCount: number;
+  agenticCommerceReadyCount: number;
   ucpReadyOrigins: number;
   llmsTxtCustomOrigins: number;
   indexableCount: number;

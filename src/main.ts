@@ -118,17 +118,20 @@ export async function runAuditPipeline(
       await runCommitExclusive(async () => {
         if (stoppedByChargeLimit || abortController.signal.aborted) return;
 
+        // Save data BEFORE charging so push failures never cause an unbacked charge,
+        // and non-PPE/free runs (chargedCount: 0, eventChargeLimitReached: false) never drop rows.
+        await deps.pushData(record);
+        records.push(record);
+        for (const issue of record.issues) {
+          issueCounts.set(issue.code, (issueCounts.get(issue.code) ?? 0) + 1);
+        }
+
         const idempotencyKey = buildChargeIdempotencyKey(targetUrl);
         const chargeResult = await deps.chargePageAudited(idempotencyKey);
         const charged = typeof chargeResult.chargedCount === 'number' ? chargeResult.chargedCount : 1;
 
         if (charged > 0) {
           totalChargedEvents += charged;
-          await deps.pushData(record);
-          records.push(record);
-          for (const issue of record.issues) {
-            issueCounts.set(issue.code, (issueCounts.get(issue.code) ?? 0) + 1);
-          }
         }
 
         if (chargeResult.eventChargeLimitReached) {
@@ -186,9 +189,10 @@ export async function runAuditPipeline(
     averageReadinessScore: avgScore,
     whatsappReadyCount: records.filter((r) => r.whatsappPreviewReady).length,
     withProductJsonLdCount: records.filter((r) => r.hasProductJsonLd).length,
-    agenticProductReadyCount: records.filter(
+    productSchemaCompleteCount: records.filter(
       (r) => r.hasProductJsonLd && r.missingAgenticProductFields.length === 0
     ).length,
+    agenticCommerceReadyCount: records.filter((r) => r.agenticCommerceReady).length,
     ucpReadyOrigins: ucpReadyOriginSet.size,
     llmsTxtCustomOrigins: llmsTxtCustomOriginSet.size,
     indexableCount: records.filter((r) => r.isIndexable).length,

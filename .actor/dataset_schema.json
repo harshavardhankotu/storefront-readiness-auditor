@@ -1,73 +1,536 @@
 {
   "actorSpecification": 1,
   "fields": {
-    "url": { "label": "URL", "format": "link" },
-    "finalUrl": { "label": "Final URL", "format": "link" },
-    "httpStatus": { "label": "HTTP", "format": "number" },
-    "redirectHops": { "label": "Redirects", "format": "number" },
-    "responseTimeMs": { "label": "Time (ms)", "format": "number" },
-    "readinessScore": { "label": "Score", "format": "number" },
-    "criticalCount": { "label": "Critical", "format": "number" },
-    "warningCount": { "label": "Warnings", "format": "number" },
-    "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
-    "ogTitle": { "label": "og:title", "format": "text" },
-    "ogUrl": { "label": "og:url", "format": "link" },
-    "ogImage": { "label": "og:image", "format": "link" },
-    "ogImageRaw": { "label": "Raw og:image", "format": "text" },
-    "ogImageIsAbsoluteUrl": { "label": "Absolute URL", "format": "boolean" },
-    "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
-    "ogImageStatus": { "label": "OG Img HTTP", "format": "number" },
-    "ogImageContentType": { "label": "Img MIME", "format": "text" },
-    "ogImageBytes": { "label": "OG Img Bytes", "format": "number" },
-    "ogImageWidth": { "label": "OG Img Width", "format": "number" },
-    "ogImageHeight": { "label": "OG Img Height", "format": "number" },
-    "ogImageDimensionsOk": { "label": "Dimensions OK", "format": "boolean" },
-    "ogImageDimensionsStatus": { "label": "Dimensions Status", "format": "text" },
-    "ogTagsInHeadFirst300Kb": { "label": "OG in <head> <=300KB", "format": "boolean" },
-    "ogImageOversizedForWhatsApp": { "label": "OG Img >=600KB", "format": "boolean" },
-    "whatsappPreviewStatus": { "label": "WhatsApp Status", "format": "text" },
-    "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
-    "jsonLdBlockCount": { "label": "JSON-LD Blocks", "format": "number" },
-    "jsonLdInvalidCount": { "label": "Invalid JSON-LD", "format": "number" },
-    "productName": { "label": "Product Name", "format": "text" },
-    "productPrice": { "label": "Price", "format": "text" },
-    "productCurrency": { "label": "Currency", "format": "text" },
-    "productAvailability": { "label": "Availability", "format": "text" },
-    "productGtin": { "label": "GTIN (GS1)", "format": "text" },
-    "productMpn": { "label": "MPN", "format": "text" },
-    "productSku": { "label": "SKU", "format": "text" },
-    "hasAggregateRating": { "label": "Rating", "format": "boolean" },
-    "hasShippingDetails": { "label": "Shipping", "format": "boolean" },
-    "hasReturnPolicy": { "label": "Returns", "format": "boolean" },
-    "missingProductSchemaFields": { "label": "Missing Schema Fields", "format": "text" },
-    "missingAgenticProductFields": { "label": "Missing Agentic Fields", "format": "text" },
-    "ucpProfileStatus": { "label": "UCP HTTP", "format": "number" },
-    "hasValidUcpProfile": { "label": "Valid UCP", "format": "boolean" },
-    "ucpCapabilities": { "label": "UCP Capabilities", "format": "text" },
-    "llmsTxtStatus": { "label": "llms.txt HTTP", "format": "number" },
-    "hasLlmsTxt": { "label": "Has llms.txt", "format": "boolean" },
-    "llmsTxtSource": { "label": "llms.txt Source", "format": "text" },
-    "agenticCommerceReady": { "label": "Agentic Ready", "format": "boolean" },
-    "title": { "label": "Title", "format": "text" },
-    "titleLength": { "label": "Title Len", "format": "number" },
-    "metaDescriptionLength": { "label": "Meta Desc Len", "format": "number" },
-    "canonicalUrl": { "label": "Canonical URL", "format": "link" },
-    "canonicalMatchesFinal": { "label": "Canonical Match", "format": "boolean" },
-    "isIndexable": { "label": "Indexable", "format": "boolean" },
-    "robotsTxtStatus": { "label": "robots.txt HTTP", "format": "number" },
-    "inSitemap": { "label": "In Sitemap", "format": "boolean" },
-    "allowsGooglebot": { "label": "Googlebot", "format": "boolean" },
-    "allowsOaiSearchBot": { "label": "OAI-SearchBot", "format": "boolean" },
-    "allowsChatGptUser": { "label": "ChatGPT-User", "format": "boolean" },
-    "allowsPerplexityBot": { "label": "PerplexityBot", "format": "boolean" },
-    "allowsPerplexityUser": { "label": "Perplexity-User", "format": "boolean" },
-    "allowsClaudeSearchBot": { "label": "Claude-SearchBot", "format": "boolean" },
-    "allowsClaudeUser": { "label": "Claude-User", "format": "boolean" },
-    "allowsGptBot": { "label": "GPTBot (Train)", "format": "boolean" },
-    "allowsClaudeBot": { "label": "ClaudeBot (Train)", "format": "boolean" },
-    "allowsGoogleExtended": { "label": "Google-Extended (Train)", "format": "boolean" },
-    "allowsAmazonbot": { "label": "Amazonbot (Train)", "format": "boolean" },
-    "issuesSummary": { "label": "Issues Summary", "format": "text" }
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+      "url": {
+        "type": "string",
+        "title": "URL"
+      },
+      "finalUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Final URL"
+      },
+      "httpStatus": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "HTTP"
+      },
+      "redirectHops": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Redirects"
+      },
+      "responseTimeMs": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Time (ms)"
+      },
+      "readinessScore": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Score"
+      },
+      "criticalCount": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Critical"
+      },
+      "warningCount": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Warnings"
+      },
+      "whatsappPreviewReady": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "WhatsApp Ready"
+      },
+      "ogTitle": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "og:title"
+      },
+      "ogUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "og:url"
+      },
+      "ogImage": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "og:image"
+      },
+      "ogImageRaw": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Raw og:image"
+      },
+      "ogImageIsAbsoluteUrl": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Absolute URL"
+      },
+      "ogImageIsHttps": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "HTTPS"
+      },
+      "ogImageStatus": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "OG Img HTTP"
+      },
+      "ogImageContentType": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Img MIME"
+      },
+      "ogImageBytes": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "OG Img Bytes"
+      },
+      "ogImageWidth": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "OG Img Width"
+      },
+      "ogImageHeight": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "OG Img Height"
+      },
+      "ogImageDimensionsOk": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Dimensions OK"
+      },
+      "ogImageDimensionsStatus": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Dimensions Status"
+      },
+      "ogTagsInHeadFirst300Kb": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "OG in <head> <=300KB"
+      },
+      "ogImageOversizedForWhatsApp": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "OG Img >=600KB"
+      },
+      "whatsappPreviewStatus": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "WhatsApp Status"
+      },
+      "hasProductJsonLd": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Product Schema"
+      },
+      "jsonLdBlockCount": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "JSON-LD Blocks"
+      },
+      "jsonLdInvalidCount": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Invalid JSON-LD"
+      },
+      "productName": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Product Name"
+      },
+      "productPrice": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Price"
+      },
+      "productCurrency": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Currency"
+      },
+      "productAvailability": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Availability"
+      },
+      "productGtin": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "GTIN (GS1)"
+      },
+      "productMpn": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "MPN"
+      },
+      "productSku": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "SKU"
+      },
+      "hasAggregateRating": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Rating"
+      },
+      "hasShippingDetails": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Shipping"
+      },
+      "hasReturnPolicy": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Returns"
+      },
+      "missingProductSchemaFields": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "title": "Missing Schema Fields",
+        "items": {
+          "type": "string"
+        }
+      },
+      "missingAgenticProductFields": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "title": "Missing Agentic Fields",
+        "items": {
+          "type": "string"
+        }
+      },
+      "ucpProfileStatus": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "UCP HTTP"
+      },
+      "hasValidUcpProfile": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Valid UCP"
+      },
+      "ucpCapabilities": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "title": "UCP Capabilities",
+        "items": {
+          "type": "string"
+        }
+      },
+      "llmsTxtStatus": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "llms.txt HTTP"
+      },
+      "hasLlmsTxt": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Has llms.txt"
+      },
+      "llmsTxtSource": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "llms.txt Source"
+      },
+      "agenticCommerceReady": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Agentic Ready"
+      },
+      "title": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Title"
+      },
+      "titleLength": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Title Len"
+      },
+      "metaDescriptionLength": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "Meta Desc Len"
+      },
+      "canonicalUrl": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Canonical URL"
+      },
+      "canonicalMatchesFinal": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Canonical Match"
+      },
+      "isIndexable": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Indexable"
+      },
+      "robotsTxtStatus": {
+        "type": [
+          "number",
+          "null"
+        ],
+        "title": "robots.txt HTTP"
+      },
+      "inSitemap": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "In Sitemap"
+      },
+      "allowsGooglebot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Googlebot"
+      },
+      "allowsOaiSearchBot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "OAI-SearchBot"
+      },
+      "allowsChatGptUser": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "ChatGPT-User"
+      },
+      "allowsPerplexityBot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "PerplexityBot"
+      },
+      "allowsPerplexityUser": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Perplexity-User"
+      },
+      "allowsClaudeSearchBot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Claude-SearchBot"
+      },
+      "allowsClaudeUser": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Claude-User"
+      },
+      "allowsGptBot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "GPTBot (Train)"
+      },
+      "allowsClaudeBot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "ClaudeBot (Train)"
+      },
+      "allowsGoogleExtended": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Google-Extended (Train)"
+      },
+      "allowsAmazonbot": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "title": "Amazonbot (Train)"
+      },
+      "issuesSummary": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "title": "Issues Summary"
+      },
+      "jsonLdTypes": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "title": "jsonLdTypes",
+        "items": {
+          "type": "string"
+        }
+      },
+      "issues": {
+        "type": [
+          "array",
+          "null"
+        ],
+        "title": "Audit Issues",
+        "items": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "severity": {
+              "type": "string",
+              "enum": [
+                "CRITICAL",
+                "WARNING",
+                "INFO"
+              ]
+            },
+            "category": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "evidence": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "severity",
+            "category",
+            "message",
+            "evidence"
+          ],
+          "additionalProperties": true
+        }
+      }
+    },
+    "additionalProperties": true
   },
   "views": {
     "overview": {
@@ -90,16 +553,46 @@
       "display": {
         "component": "table",
         "properties": {
-          "url": { "label": "URL", "format": "link" },
-          "httpStatus": { "label": "HTTP", "format": "number" },
-          "readinessScore": { "label": "Score", "format": "number" },
-          "criticalCount": { "label": "Critical", "format": "number" },
-          "warningCount": { "label": "Warnings", "format": "number" },
-          "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
-          "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
-          "isIndexable": { "label": "Indexable", "format": "boolean" },
-          "responseTimeMs": { "label": "Time (ms)", "format": "number" },
-          "issuesSummary": { "label": "Issues", "format": "text" }
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "httpStatus": {
+            "label": "HTTP",
+            "format": "number"
+          },
+          "readinessScore": {
+            "label": "Score",
+            "format": "number"
+          },
+          "criticalCount": {
+            "label": "Critical",
+            "format": "number"
+          },
+          "warningCount": {
+            "label": "Warnings",
+            "format": "number"
+          },
+          "whatsappPreviewReady": {
+            "label": "WhatsApp Ready",
+            "format": "boolean"
+          },
+          "hasProductJsonLd": {
+            "label": "Product Schema",
+            "format": "boolean"
+          },
+          "isIndexable": {
+            "label": "Indexable",
+            "format": "boolean"
+          },
+          "responseTimeMs": {
+            "label": "Time (ms)",
+            "format": "number"
+          },
+          "issuesSummary": {
+            "label": "Issues",
+            "format": "text"
+          }
         }
       }
     },
@@ -129,22 +622,70 @@
       "display": {
         "component": "table",
         "properties": {
-          "url": { "label": "URL", "format": "link" },
-          "whatsappPreviewReady": { "label": "WhatsApp Ready", "format": "boolean" },
-          "whatsappPreviewStatus": { "label": "Status", "format": "text" },
-          "ogTitle": { "label": "og:title", "format": "text" },
-          "ogUrl": { "label": "og:url", "format": "link" },
-          "ogImageRaw": { "label": "Raw og:image", "format": "text" },
-          "ogImageIsAbsoluteUrl": { "label": "Absolute", "format": "boolean" },
-          "ogImageIsHttps": { "label": "HTTPS", "format": "boolean" },
-          "ogTagsInHeadFirst300Kb": { "label": "Head <=300KB", "format": "boolean" },
-          "ogImageStatus": { "label": "Img HTTP", "format": "number" },
-          "ogImageBytes": { "label": "Bytes", "format": "number" },
-          "ogImageWidth": { "label": "Width", "format": "number" },
-          "ogImageHeight": { "label": "Height", "format": "number" },
-          "ogImageDimensionsStatus": { "label": "Dims Status", "format": "text" },
-          "ogImageOversizedForWhatsApp": { "label": ">=600 KB", "format": "boolean" },
-          "issuesSummary": { "label": "Issues", "format": "text" }
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "whatsappPreviewReady": {
+            "label": "WhatsApp Ready",
+            "format": "boolean"
+          },
+          "whatsappPreviewStatus": {
+            "label": "Status",
+            "format": "text"
+          },
+          "ogTitle": {
+            "label": "og:title",
+            "format": "text"
+          },
+          "ogUrl": {
+            "label": "og:url",
+            "format": "link"
+          },
+          "ogImageRaw": {
+            "label": "Raw og:image",
+            "format": "text"
+          },
+          "ogImageIsAbsoluteUrl": {
+            "label": "Absolute",
+            "format": "boolean"
+          },
+          "ogImageIsHttps": {
+            "label": "HTTPS",
+            "format": "boolean"
+          },
+          "ogTagsInHeadFirst300Kb": {
+            "label": "Head <=300KB",
+            "format": "boolean"
+          },
+          "ogImageStatus": {
+            "label": "Img HTTP",
+            "format": "number"
+          },
+          "ogImageBytes": {
+            "label": "Bytes",
+            "format": "number"
+          },
+          "ogImageWidth": {
+            "label": "Width",
+            "format": "number"
+          },
+          "ogImageHeight": {
+            "label": "Height",
+            "format": "number"
+          },
+          "ogImageDimensionsStatus": {
+            "label": "Dims Status",
+            "format": "text"
+          },
+          "ogImageOversizedForWhatsApp": {
+            "label": ">=600 KB",
+            "format": "boolean"
+          },
+          "issuesSummary": {
+            "label": "Issues",
+            "format": "text"
+          }
         }
       }
     },
@@ -173,18 +714,54 @@
       "display": {
         "component": "table",
         "properties": {
-          "url": { "label": "URL", "format": "link" },
-          "hasProductJsonLd": { "label": "Product Schema", "format": "boolean" },
-          "jsonLdBlockCount": { "label": "Blocks", "format": "number" },
-          "jsonLdInvalidCount": { "label": "Invalid", "format": "number" },
-          "productName": { "label": "Product", "format": "text" },
-          "productPrice": { "label": "Price", "format": "text" },
-          "productCurrency": { "label": "Currency", "format": "text" },
-          "productAvailability": { "label": "Stock", "format": "text" },
-          "titleLength": { "label": "Title Len", "format": "number" },
-          "metaDescriptionLength": { "label": "Meta Desc Len", "format": "number" },
-          "canonicalMatchesFinal": { "label": "Canonical OK", "format": "boolean" },
-          "isIndexable": { "label": "Indexable", "format": "boolean" }
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "hasProductJsonLd": {
+            "label": "Product Schema",
+            "format": "boolean"
+          },
+          "jsonLdBlockCount": {
+            "label": "Blocks",
+            "format": "number"
+          },
+          "jsonLdInvalidCount": {
+            "label": "Invalid",
+            "format": "number"
+          },
+          "productName": {
+            "label": "Product",
+            "format": "text"
+          },
+          "productPrice": {
+            "label": "Price",
+            "format": "text"
+          },
+          "productCurrency": {
+            "label": "Currency",
+            "format": "text"
+          },
+          "productAvailability": {
+            "label": "Stock",
+            "format": "text"
+          },
+          "titleLength": {
+            "label": "Title Len",
+            "format": "number"
+          },
+          "metaDescriptionLength": {
+            "label": "Meta Desc Len",
+            "format": "number"
+          },
+          "canonicalMatchesFinal": {
+            "label": "Canonical OK",
+            "format": "boolean"
+          },
+          "isIndexable": {
+            "label": "Indexable",
+            "format": "boolean"
+          }
         }
       }
     },
@@ -216,23 +793,74 @@
       "display": {
         "component": "table",
         "properties": {
-          "url": { "label": "URL", "format": "link" },
-          "agenticCommerceReady": { "label": "Agentic Ready", "format": "boolean" },
-          "hasValidUcpProfile": { "label": "Valid UCP", "format": "boolean" },
-          "ucpProfileStatus": { "label": "UCP HTTP", "format": "number" },
-          "ucpCapabilities": { "label": "UCP Caps", "format": "text" },
-          "hasLlmsTxt": { "label": "llms.txt", "format": "boolean" },
-          "llmsTxtSource": { "label": "Source", "format": "text" },
-          "productPrice": { "label": "Price", "format": "text" },
-          "productAvailability": { "label": "Stock", "format": "text" },
-          "productGtin": { "label": "GTIN", "format": "text" },
-          "productMpn": { "label": "MPN", "format": "text" },
-          "productSku": { "label": "SKU", "format": "text" },
-          "hasAggregateRating": { "label": "Rating", "format": "boolean" },
-          "hasShippingDetails": { "label": "Shipping", "format": "boolean" },
-          "hasReturnPolicy": { "label": "Returns", "format": "boolean" },
-          "missingAgenticProductFields": { "label": "Missing Fields", "format": "text" },
-          "issuesSummary": { "label": "Issues", "format": "text" }
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "agenticCommerceReady": {
+            "label": "Agentic Ready",
+            "format": "boolean"
+          },
+          "hasValidUcpProfile": {
+            "label": "Valid UCP",
+            "format": "boolean"
+          },
+          "ucpProfileStatus": {
+            "label": "UCP HTTP",
+            "format": "number"
+          },
+          "ucpCapabilities": {
+            "label": "UCP Caps",
+            "format": "text"
+          },
+          "hasLlmsTxt": {
+            "label": "llms.txt",
+            "format": "boolean"
+          },
+          "llmsTxtSource": {
+            "label": "Source",
+            "format": "text"
+          },
+          "productPrice": {
+            "label": "Price",
+            "format": "text"
+          },
+          "productAvailability": {
+            "label": "Stock",
+            "format": "text"
+          },
+          "productGtin": {
+            "label": "GTIN",
+            "format": "text"
+          },
+          "productMpn": {
+            "label": "MPN",
+            "format": "text"
+          },
+          "productSku": {
+            "label": "SKU",
+            "format": "text"
+          },
+          "hasAggregateRating": {
+            "label": "Rating",
+            "format": "boolean"
+          },
+          "hasShippingDetails": {
+            "label": "Shipping",
+            "format": "boolean"
+          },
+          "hasReturnPolicy": {
+            "label": "Returns",
+            "format": "boolean"
+          },
+          "missingAgenticProductFields": {
+            "label": "Missing Fields",
+            "format": "text"
+          },
+          "issuesSummary": {
+            "label": "Issues",
+            "format": "text"
+          }
         }
       }
     },
@@ -261,21 +889,66 @@
       "display": {
         "component": "table",
         "properties": {
-          "url": { "label": "URL", "format": "link" },
-          "robotsTxtStatus": { "label": "robots HTTP", "format": "number" },
-          "inSitemap": { "label": "In Sitemap", "format": "boolean" },
-          "allowsGooglebot": { "label": "Googlebot", "format": "boolean" },
-          "allowsOaiSearchBot": { "label": "OAI-Search", "format": "boolean" },
-          "allowsChatGptUser": { "label": "ChatGPT-User", "format": "boolean" },
-          "allowsPerplexityBot": { "label": "Perplexity", "format": "boolean" },
-          "allowsPerplexityUser": { "label": "Pplx-User", "format": "boolean" },
-          "allowsClaudeSearchBot": { "label": "Claude-Search", "format": "boolean" },
-          "allowsClaudeUser": { "label": "Claude-User", "format": "boolean" },
-          "allowsGptBot": { "label": "GPTBot", "format": "boolean" },
-          "allowsClaudeBot": { "label": "ClaudeBot", "format": "boolean" },
-          "allowsGoogleExtended": { "label": "Google-Ext", "format": "boolean" },
-          "allowsAmazonbot": { "label": "Amazonbot", "format": "boolean" },
-          "issuesSummary": { "label": "Issues", "format": "text" }
+          "url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "robotsTxtStatus": {
+            "label": "robots HTTP",
+            "format": "number"
+          },
+          "inSitemap": {
+            "label": "In Sitemap",
+            "format": "boolean"
+          },
+          "allowsGooglebot": {
+            "label": "Googlebot",
+            "format": "boolean"
+          },
+          "allowsOaiSearchBot": {
+            "label": "OAI-Search",
+            "format": "boolean"
+          },
+          "allowsChatGptUser": {
+            "label": "ChatGPT-User",
+            "format": "boolean"
+          },
+          "allowsPerplexityBot": {
+            "label": "Perplexity",
+            "format": "boolean"
+          },
+          "allowsPerplexityUser": {
+            "label": "Pplx-User",
+            "format": "boolean"
+          },
+          "allowsClaudeSearchBot": {
+            "label": "Claude-Search",
+            "format": "boolean"
+          },
+          "allowsClaudeUser": {
+            "label": "Claude-User",
+            "format": "boolean"
+          },
+          "allowsGptBot": {
+            "label": "GPTBot",
+            "format": "boolean"
+          },
+          "allowsClaudeBot": {
+            "label": "ClaudeBot",
+            "format": "boolean"
+          },
+          "allowsGoogleExtended": {
+            "label": "Google-Ext",
+            "format": "boolean"
+          },
+          "allowsAmazonbot": {
+            "label": "Amazonbot",
+            "format": "boolean"
+          },
+          "issuesSummary": {
+            "label": "Issues",
+            "format": "text"
+          }
         }
       }
     }
